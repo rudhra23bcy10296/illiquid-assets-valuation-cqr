@@ -10,6 +10,9 @@ from __future__ import annotations
 import numpy as np
 from scipy.optimize import brentq
 
+VALID_FREQUENCIES: tuple[int, ...] = (0, 1, 2, 4, 12)
+MAX_COUPON_PERIODS: int = 1200
+
 
 def _validate_scalar_inputs(
     face_value: float,
@@ -29,15 +32,16 @@ def _validate_scalar_inputs(
         raise ValueError(f"coupon_rate must be >= 0, got {coupon_rate}")
     if years_to_maturity <= 0.0:
         raise ValueError(f"years_to_maturity must be > 0, got {years_to_maturity}")
-    if freq not in (1, 2, 4):
-        raise ValueError(f"freq must be 1, 2, or 4, got {freq}")
+    if freq not in VALID_FREQUENCIES:
+        raise ValueError(f"freq must be one of {VALID_FREQUENCIES}, got {freq}")
 
 
 def total_yield_decimal(govt_yield: float, credit_spread_bps: float, freq: int = 2) -> float:
     """Convert benchmark yield (decimal) + spread (bps) into a safe periodic yield."""
+    eff_freq = max(int(freq), 1)
     raw_yield = float(govt_yield) + float(credit_spread_bps) / 10_000.0
     # Prevent 1 + y/freq <= 0, which would make discount factors undefined.
-    min_safe_yield = -0.95 * float(freq)
+    min_safe_yield = -0.95 * float(eff_freq)
     return max(raw_yield, min_safe_yield)
 
 
@@ -51,10 +55,9 @@ def price_bond(
 ) -> float:
     """Compute exact full present value (dirty/invoice price) of a fixed-coupon bond.
 
-    Uses periodic compounding at frequency ``freq`` over exact cash-flow times
-    stepped backward from maturity. Because all cash flows and discount factors
-    are strictly positive, the returned price is strictly > 0 and strictly
-    monotonically decreasing in ``credit_spread_bps``.
+    Supports annual (1), semi-annual (2), quarterly (4), monthly (12), and
+    zero-coupon (0, annualized discounting) conventions. Returned price is
+    always strictly > 0 and strictly monotonically decreasing in credit_spread_bps.
     """
     _validate_scalar_inputs(
         face_value=face_value,
@@ -66,11 +69,18 @@ def price_bond(
     )
 
     y = total_yield_decimal(govt_yield, credit_spread_bps, freq=freq)
+    if freq == 0:
+        pv = float(face_value * np.power(1.0 + y, -years_to_maturity))
+        return max(pv, 1e-300)
+
     step = 1.0 / float(freq)
     n_payments = int(np.ceil(years_to_maturity * freq - 1e-12))
     n_payments = max(n_payments, 1)
+    if n_payments > MAX_COUPON_PERIODS:
+        raise ValueError(
+            f"years_to_maturity * freq ({n_payments}) exceeds safe period cap ({MAX_COUPON_PERIODS})."
+        )
 
-    # Payment times counting backward from maturity: T, T - 1/freq, ... > 0
     k = np.arange(n_payments, dtype=np.float64)
     payment_times = years_to_maturity - k * step
     payment_times = payment_times[payment_times > 1e-12]
@@ -83,7 +93,7 @@ def price_bond(
 
     pv_coupons = float(np.sum(coupon_cf * discount_factors))
     pv_principal = float(face_value * np.power(base, -float(freq) * years_to_maturity))
-    return pv_coupons + pv_principal
+    return max(pv_coupons + pv_principal, 1e-300)
 
 
 def accrued_interest(
@@ -95,8 +105,10 @@ def accrued_interest(
     """Compute linear accrued interest since the last coupon date."""
     if face_value <= 0.0 or coupon_rate < 0.0 or years_to_maturity <= 0.0:
         raise ValueError("face_value > 0, coupon_rate >= 0, years_to_maturity > 0 required.")
-    if freq not in (1, 2, 4):
-        raise ValueError(f"freq must be 1, 2, or 4, got {freq}")
+    if freq not in VALID_FREQUENCIES:
+        raise ValueError(f"freq must be one of {VALID_FREQUENCIES}, got {freq}")
+    if freq == 0:
+        return 0.0
 
     total_periods = years_to_maturity * float(freq)
     rem = total_periods % 1.0
@@ -108,46 +120,32 @@ def accrued_interest(
     return float(coupon_cf * elapsed_frac)
 
 
-def price_bonds_vectorized(
-    face_value: np.ndarray | float,
-    coupon_rate: np.ndarray,
-    years_to_maturity: np.ndarray,
-    govt_yield: np.ndarray,
-    credit_spread_bps: np.ndarray,
-    freq: int = 2,
+def _price_uniform_freq(
+    faces: np.ndarray,
+    coupons: np.ndarray,
+    maturities: np.ndarray,
+    gov_y: np.ndarray,
+    spreads: np.ndarray,
+    freq: int,
 ) -> np.ndarray:
-    """Vectorized full DCF bond pricer for fast batch inference.
+    """Vectorized pricer for a batch sharing a single valid coupon frequency."""
+    if freq not in VALID_FREQUENCIES:
+        raise ValueError(f"freq must be one of {VALID_FREQUENCIES}, got {freq}")
 
-    Matches :func:`price_bond` to machine precision while pricing thousands of
-    bonds in milliseconds.
-    """
-    if freq not in (1, 2, 4):
-        raise ValueError(f"freq must be 1, 2, or 4, got {freq}")
-
-    coupons = np.asarray(coupon_rate, dtype=np.float64)
-    maturities = np.asarray(years_to_maturity, dtype=np.float64)
-    gov_y = np.asarray(govt_yield, dtype=np.float64)
-    spreads = np.asarray(credit_spread_bps, dtype=np.float64)
-    faces = np.broadcast_to(np.asarray(face_value, dtype=np.float64), maturities.shape)
-
-    if not (
-        np.all(np.isfinite(faces))
-        and np.all(np.isfinite(coupons))
-        and np.all(np.isfinite(maturities))
-        and np.all(np.isfinite(gov_y))
-        and np.all(np.isfinite(spreads))
-    ):
-        raise ValueError("Vectorized bond inputs contain NaN or infinite values.")
-    if np.any(faces <= 0.0) or np.any(coupons < 0.0) or np.any(maturities <= 0.0):
-        raise ValueError("Vectorized bond inputs violate face > 0, coupon >= 0, maturity > 0.")
+    if freq == 0:
+        y = np.maximum(gov_y + spreads / 10_000.0, -0.95)
+        return np.maximum(faces * np.power(1.0 + y, -maturities), 1e-300)
 
     y = np.maximum(gov_y + spreads / 10_000.0, -0.95 * float(freq))
     base = 1.0 + y / float(freq)
 
     max_n = int(np.max(np.ceil(maturities * freq - 1e-12)))
     max_n = max(max_n, 1)
+    if max_n > MAX_COUPON_PERIODS:
+        raise ValueError(
+            f"years_to_maturity * freq ({max_n}) exceeds safe period cap ({MAX_COUPON_PERIODS})."
+        )
 
-    # Shape: (N, max_n) — each row counts backward from that bond's maturity.
     k = np.arange(max_n, dtype=np.float64)[None, :]
     step = 1.0 / float(freq)
     payment_times = maturities[:, None] - k * step
@@ -160,7 +158,60 @@ def price_bonds_vectorized(
     coupon_cf = (faces * coupons * step)[:, None]
     pv_coupons = np.sum(coupon_cf * discount_factors, axis=1)
     pv_principal = faces * np.power(base, -float(freq) * maturities)
-    return pv_coupons + pv_principal
+    return np.maximum(pv_coupons + pv_principal, 1e-300)
+
+
+def price_bonds_vectorized(
+    face_value: np.ndarray | float,
+    coupon_rate: np.ndarray | float,
+    years_to_maturity: np.ndarray | float,
+    govt_yield: np.ndarray | float,
+    credit_spread_bps: np.ndarray | float,
+    freq: np.ndarray | int = 2,
+) -> np.ndarray:
+    """Vectorized full DCF bond pricer supporting empty arrays, scalars, and per-row frequencies.
+
+    Matches :func:`price_bond` to machine precision while pricing thousands of
+    bonds in milliseconds.
+    """
+    coupons = np.atleast_1d(np.asarray(coupon_rate, dtype=np.float64))
+    maturities = np.atleast_1d(np.asarray(years_to_maturity, dtype=np.float64))
+    gov_y = np.atleast_1d(np.asarray(govt_yield, dtype=np.float64))
+    spreads = np.atleast_1d(np.asarray(credit_spread_bps, dtype=np.float64))
+
+    if maturities.size == 0 or coupons.size == 0:
+        return np.empty(0, dtype=np.float64)
+
+    target_shape = np.broadcast_shapes(coupons.shape, maturities.shape, gov_y.shape, spreads.shape)
+    coupons = np.broadcast_to(coupons, target_shape)
+    maturities = np.broadcast_to(maturities, target_shape)
+    gov_y = np.broadcast_to(gov_y, target_shape)
+    spreads = np.broadcast_to(spreads, target_shape)
+    faces = np.broadcast_to(np.asarray(face_value, dtype=np.float64), target_shape)
+    freqs = np.broadcast_to(np.asarray(freq, dtype=np.int64), target_shape)
+
+    if not (
+        np.all(np.isfinite(faces))
+        and np.all(np.isfinite(coupons))
+        and np.all(np.isfinite(maturities))
+        and np.all(np.isfinite(gov_y))
+        and np.all(np.isfinite(spreads))
+    ):
+        raise ValueError("Vectorized bond inputs contain NaN or infinite values.")
+    if np.any(faces <= 0.0) or np.any(coupons < 0.0) or np.any(maturities <= 0.0):
+        raise ValueError("Vectorized bond inputs violate face > 0, coupon >= 0, maturity > 0.")
+
+    unique_freqs = np.unique(freqs)
+    if unique_freqs.size == 1:
+        return _price_uniform_freq(faces, coupons, maturities, gov_y, spreads, int(unique_freqs[0]))
+
+    out = np.empty_like(maturities, dtype=np.float64)
+    for f_val in unique_freqs:
+        mask = freqs == f_val
+        out[mask] = _price_uniform_freq(
+            faces[mask], coupons[mask], maturities[mask], gov_y[mask], spreads[mask], int(f_val)
+        )
+    return out
 
 
 def implied_spread_bps(

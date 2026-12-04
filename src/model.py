@@ -110,17 +110,19 @@ class IlliquidBondValuationModel:
 
         # Calibrate recency-weighted scaled CQR nonconformity scores on strictly held-out cal_df.
         x_cal = self.feature_builder.transform(cal_df)
-        y_cal = cal_df["credit_spread_bps"].to_numpy(dtype=np.float64)
+        y_cal = pd.to_numeric(cal_df["credit_spread_bps"], errors="coerce").to_numpy(dtype=np.float64)
+        if not np.all(np.isfinite(y_cal)):
+            raise ValueError("cal_df['credit_spread_bps'] must be finite with no NaN values.")
         cal_scale = compute_liquidity_scale(cal_df)
 
-        # Assign exponential recency weights by unique calibration trade_date
-        # so recent market volatility/regime shifts carry higher weight (decay per day).
-        unique_cal_dates = np.sort(cal_df["trade_date"].unique())
-        date_to_age = {d: len(unique_cal_dates) - 1 - i for i, d in enumerate(unique_cal_dates)}
-        cal_weights = np.array(
-            [0.85 ** date_to_age[d] for d in cal_df["trade_date"]],
-            dtype=np.float64,
-        )
+        # Assign exponential recency weights by calendar days with an adaptive half-life
+        # so recent regimes dominate without collapsing effective sample size.
+        cal_dates = pd.to_datetime(cal_df["trade_date"], format="mixed", errors="raise")
+        max_cal_date = cal_dates.max()
+        age_days = (max_cal_date - cal_dates).dt.days.to_numpy(dtype=np.float64)
+        span_days = float(age_days.max()) if age_days.size > 0 else 0.0
+        half_life_days = max(4.2, span_days / 8.5)
+        cal_weights = np.exp(-np.log(2.0) * age_days / half_life_days)
 
         self.conformal_margins = {}
         for c in levels:
@@ -143,6 +145,20 @@ class IlliquidBondValuationModel:
         """Predict fair spread, calibrated spread intervals, and bond prices."""
         if not self.is_fitted or self.point_model is None:
             raise RuntimeError("IlliquidBondValuationModel must be fitted before predict().")
+
+        if df.empty:
+            cols = [
+                "bond_id",
+                "trade_date",
+                "rating",
+                "days_since_last_trade",
+                "pred_spread_bps",
+                "pred_price",
+            ]
+            for c in sorted(self.confidence_levels):
+                pct = int(round(c * 100))
+                cols.extend([f"spread_low_{pct}", f"spread_high_{pct}", f"price_low_{pct}", f"price_high_{pct}", f"price_width_{pct}"])
+            return pd.DataFrame(columns=cols)
 
         x = self.feature_builder.transform(df)
         scale = compute_liquidity_scale(df)
@@ -182,6 +198,7 @@ class IlliquidBondValuationModel:
         coupons = df["coupon_rate"].to_numpy(dtype=np.float64)
         maturities = df["years_to_maturity"].to_numpy(dtype=np.float64)
         gov_y = df["govt_yield"].to_numpy(dtype=np.float64)
+        freqs = df["freq"].to_numpy(dtype=np.int64) if "freq" in df.columns else 2
 
         out = pd.DataFrame(
             {
@@ -190,7 +207,7 @@ class IlliquidBondValuationModel:
                 "rating": df["rating"].to_numpy(),
                 "days_since_last_trade": df["days_since_last_trade"].to_numpy(dtype=np.float64),
                 "pred_spread_bps": spread_point,
-                "pred_price": price_bonds_vectorized(faces, coupons, maturities, gov_y, spread_point),
+                "pred_price": price_bonds_vectorized(faces, coupons, maturities, gov_y, spread_point, freq=freqs),
             },
             index=df.index,
         )
@@ -201,8 +218,8 @@ class IlliquidBondValuationModel:
             lo_spread, hi_spread = spread_bounds[c]
             out[f"spread_low_{pct}"] = lo_spread
             out[f"spread_high_{pct}"] = hi_spread
-            out[f"price_low_{pct}"] = price_bonds_vectorized(faces, coupons, maturities, gov_y, hi_spread)
-            out[f"price_high_{pct}"] = price_bonds_vectorized(faces, coupons, maturities, gov_y, lo_spread)
+            out[f"price_low_{pct}"] = price_bonds_vectorized(faces, coupons, maturities, gov_y, hi_spread, freq=freqs)
+            out[f"price_high_{pct}"] = price_bonds_vectorized(faces, coupons, maturities, gov_y, lo_spread, freq=freqs)
             out[f"price_width_{pct}"] = out[f"price_high_{pct}"] - out[f"price_low_{pct}"]
 
         return out

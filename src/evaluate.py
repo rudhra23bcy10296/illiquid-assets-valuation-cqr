@@ -19,19 +19,31 @@ def evaluate_predictions(
     confidence_levels: tuple[float, ...] = (0.80, 0.90, 0.95),
 ) -> dict[str, Any]:
     """Compute accuracy, empirical coverage, calibration gap, and liquidity split metrics."""
-    if "true_price" not in test_df.columns or "credit_spread_bps" not in test_df.columns:
-        raise ValueError("test_df must contain 'true_price' and 'credit_spread_bps' for evaluation.")
+    if "true_price" not in test_df.columns:
+        raise ValueError("test_df must contain 'true_price' for evaluation.")
+    if test_df.empty:
+        return {"n_test": 0, "price_mae": float("nan"), "price_rmse": float("nan"), "spread_mae_bps": float("nan"), "spread_rmse_bps": float("nan"), "coverage": {}}
 
     y_price = test_df["true_price"].to_numpy(dtype=np.float64)
-    y_spread = test_df["credit_spread_bps"].to_numpy(dtype=np.float64)
     p_price = preds_df["pred_price"].to_numpy(dtype=np.float64)
     p_spread = preds_df["pred_spread_bps"].to_numpy(dtype=np.float64)
     staleness = test_df["days_since_last_trade"].to_numpy(dtype=np.float64)
 
     price_mae = float(np.mean(np.abs(y_price - p_price)))
     price_rmse = float(np.sqrt(np.mean((y_price - p_price) ** 2)))
-    spread_mae = float(np.mean(np.abs(y_spread - p_spread)))
-    spread_rmse = float(np.sqrt(np.mean((y_spread - p_spread) ** 2)))
+
+    if "credit_spread_bps" in test_df.columns:
+        y_spread = pd.to_numeric(test_df["credit_spread_bps"], errors="coerce").to_numpy(dtype=np.float64)
+        valid = np.isfinite(y_spread) & np.isfinite(p_spread)
+        if np.any(valid):
+            spread_mae = float(np.mean(np.abs(y_spread[valid] - p_spread[valid])))
+            spread_rmse = float(np.sqrt(np.mean((y_spread[valid] - p_spread[valid]) ** 2)))
+        else:
+            spread_mae = float("nan")
+            spread_rmse = float("nan")
+    else:
+        spread_mae = float("nan")
+        spread_rmse = float("nan")
 
     liquid_mask = staleness <= 5.0
     illiquid_mask = staleness >= 20.0
@@ -81,19 +93,25 @@ def save_diagnostic_plots(
 
     # Plot 1: Target vs Empirical Coverage
     levels = sorted(metrics["coverage"].keys())
+    if not levels:
+        return saved
+
     targets = [metrics["coverage"][k]["target"] * 100.0 for k in levels]
     empirical = [metrics["coverage"][k]["empirical_coverage"] * 100.0 for k in levels]
 
+    min_axis = max(0.0, min(min(targets), min(empirical)) - 5.0)
+    max_axis = min(100.0, max(max(targets), max(empirical)) + 3.0)
+
     fig, ax = plt.subplots(figsize=(6.5, 4.5))
-    ax.plot([75, 98], [75, 98], linestyle="--", color="gray", label="Ideal Calibration")
+    ax.plot([min_axis, max_axis], [min_axis, max_axis], linestyle="--", color="gray", label="Ideal Calibration")
     ax.plot(targets, empirical, marker="o", linewidth=2.2, color="#1f6feb", label="CQR Empirical")
     for t, e in zip(targets, empirical):
         ax.annotate(f"{e:.1f}%", (t, e), textcoords="offset points", xytext=(0, 8), ha="center")
     ax.set_title("Conformal Calibration Curve (Out-of-Sample Test Set)")
     ax.set_xlabel("Target Confidence (%)")
     ax.set_ylabel("Empirical Coverage (%)")
-    ax.set_xlim(76, 98)
-    ax.set_ylim(74, 100)
+    ax.set_xlim(min_axis, max_axis)
+    ax.set_ylim(min_axis, 100.5)
     ax.grid(alpha=0.25)
     ax.legend()
     p1 = out_path / "calibration_curve.png"
@@ -102,28 +120,31 @@ def save_diagnostic_plots(
     plt.close(fig)
     saved.append(p1)
 
-    # Plot 2: Interval Width vs Illiquidity (Staleness) at 90% Confidence
+    # Plot 2: Interval Width vs Illiquidity (Staleness) at primary confidence level
     fig, ax = plt.subplots(figsize=(7.0, 4.5))
+    primary_pct = 90 if 90 in metrics["coverage"] else levels[len(levels) // 2]
     staleness = test_df["days_since_last_trade"].to_numpy(dtype=np.float64)
-    width_90 = preds_df["price_width_90"].to_numpy(dtype=np.float64)
-    ax.scatter(staleness, width_90, alpha=0.35, s=16, color="#0d9488", edgecolor="none")
+    width_col = f"price_width_{primary_pct}"
+    width_vals = preds_df[width_col].to_numpy(dtype=np.float64)
+    ax.scatter(staleness, width_vals, alpha=0.35, s=16, color="#0d9488", edgecolor="none")
 
-    bins = np.linspace(0, max(staleness.max(), 10.0), 8)
+    max_stale = max(float(np.max(staleness)), 10.0)
+    bins = np.linspace(0.0, max_stale + 1e-9, 8)
     bin_idx = np.digitize(staleness, bins)
     bx, by = [], []
     for b in range(1, len(bins)):
         mask = bin_idx == b
         if np.any(mask):
             bx.append(float(np.mean(staleness[mask])))
-            by.append(float(np.mean(width_90[mask])))
+            by.append(float(np.mean(width_vals[mask])))
     if bx:
-        ax.plot(bx, by, color="#b91c1c", linewidth=2.2, marker="s", label="Binned Mean 90% Width")
+        ax.plot(bx, by, color="#b91c1c", linewidth=2.2, marker="s", label=f"Binned Mean {primary_pct}% Width")
+        ax.legend()
 
-    ax.set_title("90% Price Interval Width vs. Days Since Last Trade")
+    ax.set_title(f"{primary_pct}% Price Interval Width vs. Days Since Last Trade")
     ax.set_xlabel("Days Since Last Trade (Staleness / Illiquidity)")
-    ax.set_ylabel("90% Confidence Interval Width (Price Points)")
+    ax.set_ylabel(f"{primary_pct}% Confidence Interval Width (Price Points)")
     ax.grid(alpha=0.25)
-    ax.legend()
     p2 = out_path / "liquidity_uncertainty.png"
     fig.tight_layout()
     fig.savefig(p2, dpi=150)

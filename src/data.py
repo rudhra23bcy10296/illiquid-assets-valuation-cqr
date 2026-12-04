@@ -2,18 +2,20 @@
 
 Generates reproducible, multi-regime fixed-income datasets where illiquid/stale
 bonds exhibit realistic spread widening and heteroskedastic dispersion, and
-validates arbitrary external CSV inputs against the expected bond schema.
+normalizes arbitrary external CSV schemas, date formats, percent units, and
+missing metadata without crashing or silently corrupting prices.
 """
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Final
 
 import numpy as np
 import pandas as pd
 
-from src.bond_math import price_bonds_vectorized
+from src.bond_math import VALID_FREQUENCIES, price_bonds_vectorized
 
 RATING_ORDER: Final[tuple[str, ...]] = (
     "AAA",
@@ -60,13 +62,34 @@ SECTOR_PREMIUM_BPS: Final[dict[str, float]] = {
 REQUIRED_INFERENCE_COLUMNS: Final[tuple[str, ...]] = (
     "bond_id",
     "trade_date",
-    "rating",
-    "sector",
     "coupon_rate",
     "years_to_maturity",
-    "govt_yield",
-    "days_since_last_trade",
 )
+
+COLUMN_ALIASES: Final[dict[str, tuple[str, ...]]] = {
+    "bond_id": ("bondid", "isin", "cusip", "ric", "ticker", "bondname", "symbol", "id"),
+    "trade_date": ("tradedate", "date", "asofdate", "pricingdate", "valuationdate", "dateweek", "issuedate"),
+    "rating": ("rating", "creditrating", "bondrating", "rrating"),
+    "sector": ("sector", "industry", "issuersector", "sectorname"),
+    "coupon_rate": ("couponrate", "coupon", "couponpct", "couponratepct"),
+    "years_to_maturity": (
+        "yearstomaturity",
+        "ttm",
+        "tenor",
+        "maturityyears",
+        "remainingmaturity",
+        "resmatr",
+        "duration",
+    ),
+    "govt_yield": ("govtyield", "gsecyield", "benchmarkyield", "treasuryyield", "riskfreerate", "rfrate"),
+    "days_since_last_trade": ("dayssincelasttrade", "staleness", "dayssincetrade", "agedays", "illiquiditydays"),
+    "face_value": ("facevalue", "parvalue", "face"),
+    "freq": ("freq", "frequency", "couponfreq"),
+    "credit_spread_bps": ("creditspreadbps", "observedspreadbps", "spreadbps", "spread"),
+    "true_price": ("trueprice", "marketprice", "price", "cleanprice", "dirtyprice", "weeklyprice"),
+}
+
+_NULL_STRINGS: Final[set[str]] = {"", "na", "n/a", "nan", "<na>", "null", "none", "--", "-"}
 
 
 def _government_yield_curve(
@@ -76,13 +99,10 @@ def _government_yield_curve(
     rng: np.random.Generator,
 ) -> np.ndarray:
     """Compute realistic upward-sloping government benchmark yields over time."""
-    # Smooth macro rate drift + a late-sample tightening regime shift.
     day_fraction = day_idx / max(n_days - 1, 1)
     daily_shock = np.cumsum(rng.normal(0.0, 0.00025, size=n_days))
     macro_level = 0.062 + 0.006 * np.sin(2.0 * np.pi * day_fraction) + daily_shock[day_idx]
     regime_bump = np.where(day_fraction > 0.72, 0.0045, 0.0)
-
-    # Term structure slope: short end ~0% add-on, 10Y+ ~0.95% add-on.
     term_slope = 0.0095 * (1.0 - np.exp(-0.28 * maturities))
     return np.clip(macro_level + regime_bump + term_slope, 0.015, 0.15)
 
@@ -93,26 +113,13 @@ def generate_synthetic_bond_market(
     n_issuers: int = 80,
     seed: int = 42,
 ) -> pd.DataFrame:
-    """Generate a chronological corporate bond valuation dataset.
-
-    Parameters
-    ----------
-    n_days:
-        Number of consecutive trading days to simulate.
-    bonds_per_day:
-        Number of bond observations per trading day.
-    n_issuers:
-        Size of the underlying issuer universe (shared across days).
-    seed:
-        Random seed guaranteeing bit-for-bit reproducible datasets.
-    """
+    """Generate a chronological corporate bond valuation dataset."""
     if n_days < 10 or bonds_per_day < 5 or n_issuers < 5:
         raise ValueError("n_days >= 10, bonds_per_day >= 5, n_issuers >= 5 required.")
 
     rng = np.random.default_rng(seed)
     n_rows = n_days * bonds_per_day
 
-    # Build a persistent issuer universe so peer & issuer histories behave realistically.
     issuer_ratings = rng.choice(
         RATING_ORDER,
         size=n_issuers,
@@ -125,7 +132,6 @@ def generate_synthetic_bond_market(
     issuer_idiosyncratic_bps = rng.normal(0.0, 12.0, size=n_issuers)
     issuer_base_liquidity = rng.uniform(0.15, 1.0, size=n_issuers)
 
-    # Assign multiple bonds per issuer.
     n_bonds = n_issuers * 3
     bond_issuer = np.arange(n_bonds) % n_issuers
     bond_base_maturity = rng.uniform(1.5, 11.5, size=n_bonds)
@@ -153,7 +159,6 @@ def generate_synthetic_bond_market(
 
     govt_yield = _government_yield_curve(years_to_maturity, day_idx, n_days, rng)
 
-    # Illiquidity depends on rating quality & issuer depth.
     rating_rank = np.array([RATING_ORDER.index(r) for r in ratings], dtype=np.float64)
     illiquidity_propensity = (
         0.35
@@ -180,7 +185,6 @@ def generate_synthetic_bond_market(
         2,
     )
 
-    # Structural credit spread + macro stress regime + heteroskedastic illiquidity noise.
     base_spread = np.array([RATING_BASE_SPREAD_BPS[r] for r in ratings], dtype=np.float64)
     sector_spread = np.array([SECTOR_PREMIUM_BPS[s] for s in bond_sectors], dtype=np.float64)
     maturity_spread = 7.5 * np.sqrt(years_to_maturity)
@@ -191,7 +195,6 @@ def generate_synthetic_bond_market(
         day_fraction > 0.72, 0.16, 0.0
     )
 
-    # Noise grows with staleness and weaker credit rating (realistic heteroskedasticity).
     noise_scale = (6.0 + 0.65 * days_since_last_trade + 2.2 * rating_rank) * (
         1.0 + np.where(day_fraction > 0.72, 0.20, 0.0)
     )
@@ -238,72 +241,211 @@ def generate_synthetic_bond_market(
     return df.sort_values(["trade_date", "bond_id"], kind="mergesort").reset_index(drop=True)
 
 
+def _norm_col_key(name: object) -> str:
+    """Normalize a column name by stripping spaces, underscores, and case."""
+    return re.sub(r"[_\s-]+", "", str(name).strip().lower())
+
+
+def _apply_column_aliases(df: pd.DataFrame) -> pd.DataFrame:
+    """Rename recognized external fixed-income column aliases to canonical names."""
+    norm_to_orig = {_norm_col_key(c): c for c in df.columns}
+    rename_map: dict[str, str] = {}
+
+    for canonical, aliases in COLUMN_ALIASES.items():
+        if canonical in df.columns:
+            continue
+        for alias in aliases:
+            if alias in norm_to_orig and norm_to_orig[alias] not in rename_map:
+                rename_map[norm_to_orig[alias]] = canonical
+                break
+
+    out = df.rename(columns=rename_map).copy()
+
+    # Derive years_to_maturity from maturity_date / MaturityDate if present.
+    if "years_to_maturity" not in out.columns and "maturitydate" in norm_to_orig:
+        mat_col = norm_to_orig["maturitydate"]
+        if "trade_date" in out.columns:
+            td = pd.to_datetime(out["trade_date"], format="mixed", errors="coerce")
+            md = pd.to_datetime(out[mat_col], format="mixed", errors="coerce")
+            out["years_to_maturity"] = (md - td).dt.days / 365.25
+
+    return out
+
+
+def _parse_numeric_with_pct_mask(series: pd.Series) -> tuple[pd.Series, np.ndarray]:
+    """Parse numeric strings cleanly and return (float_series, explicit_pct_mask)."""
+    if pd.api.types.is_numeric_dtype(series):
+        return series.astype(np.float64), np.zeros(len(series), dtype=bool)
+    normalized = series.where(series.notna(), "")
+    raw_str = normalized.astype(str).str.strip()
+    has_pct = raw_str.str.endswith("%").to_numpy(dtype=bool)
+    cleaned = raw_str.str.rstrip("%").str.replace(",", "", regex=False)
+    cleaned = cleaned.mask(cleaned.str.lower().isin(_NULL_STRINGS), np.nan)
+    return pd.to_numeric(cleaned, errors="raise").astype(np.float64), has_pct
+
+
+def _parse_numeric_series(series: pd.Series) -> pd.Series:
+    """Parse numeric strings cleanly (handles '8.5%', 'N/A', '--', pd.NA) while rejecting invalid text."""
+    parsed, _ = _parse_numeric_with_pct_mask(series)
+    return parsed
+
+
+def _normalize_rate_units(
+    values: pd.Series,
+    pct_threshold: float,
+    explicit_pct_mask: np.ndarray | None = None,
+) -> pd.Series:
+    """Convert percentage-scale rates to decimals (checking column scale before '%' conversion)."""
+    raw_arr = values.to_numpy(dtype=np.float64)
+    raw_positive = raw_arr[np.isfinite(raw_arr) & (raw_arr > 0.0)]
+    is_pct_column = raw_positive.size > 0 and float(np.median(raw_positive)) > pct_threshold
+
+    if is_pct_column:
+        return pd.Series(raw_arr / 100.0, index=values.index)
+
+    arr = raw_arr.copy()
+    if explicit_pct_mask is not None and np.any(explicit_pct_mask):
+        arr = np.where(explicit_pct_mask, arr / 100.0, arr)
+    unmarked = ~explicit_pct_mask if explicit_pct_mask is not None else np.ones_like(arr, dtype=bool)
+    arr = np.where(unmarked & (arr > pct_threshold), arr / 100.0, arr)
+    return pd.Series(arr, index=values.index)
+
+
+def _parse_trade_dates(series: pd.Series) -> pd.Series:
+    """Parse string/mixed/YYYYMMDD-integer dates safely without epoch-ns bugs."""
+    if pd.api.types.is_integer_dtype(series):
+        as_str = series.astype(str).str.strip()
+        if as_str.str.fullmatch(r"\d{8}").all():
+            parsed = pd.to_datetime(as_str, format="%Y%m%d", errors="raise")
+            return parsed.dt.strftime("%Y-%m-%d")
+
+    raw_str = series.where(series.notna(), pd.NA)
+    if raw_str.isna().any():
+        raise ValueError("trade_date contains missing/NaN values and cannot be ordered chronologically.")
+
+    str_vals = raw_str.astype(str).str.strip()
+    if str_vals.str.fullmatch(r"\d{8}").all():
+        parsed = pd.to_datetime(str_vals, format="%Y%m%d", errors="raise")
+    else:
+        parsed = pd.to_datetime(str_vals, format="mixed", errors="raise")
+    if parsed.isna().any():
+        raise ValueError("trade_date contains missing/NaN values and cannot be ordered chronologically.")
+    return parsed.dt.strftime("%Y-%m-%d")
+
+
+def _normalize_rating_labels(series: pd.Series) -> pd.Series:
+    """Normalize rating strings (uppercase valid ratings, map blanks/NR to 'UNKNOWN')."""
+    cleaned = series.where(series.notna(), "").astype(str).str.strip()
+    is_unknown = cleaned.str.lower().isin(_NULL_STRINGS | {"nr", "unknown"})
+    return cleaned.str.upper().where(~is_unknown, "UNKNOWN")
+
+
 def validate_and_prepare_bond_df(df: pd.DataFrame) -> pd.DataFrame:
     """Validate and sanitize an incoming bond DataFrame (synthetic or unseen CSV).
 
-    Handles missing categorical ratings/sectors, missing liquidity proxies, and
-    enforces chronological ordering without silent data corruption.
+    Supports column aliases, percentage-to-decimal rate normalization, empty
+    0-row DataFrames, mixed date formats, and conservative missing-value defaults.
     """
-    missing_cols = [c for c in REQUIRED_INFERENCE_COLUMNS if c not in df.columns]
+    out = _apply_column_aliases(df)
+    missing_cols = [c for c in REQUIRED_INFERENCE_COLUMNS if c not in out.columns]
     if missing_cols:
         raise ValueError(f"Input bond table is missing required columns: {missing_cols}")
 
-    out = df.copy()
-    out["bond_id"] = out["bond_id"].fillna("BOND_UNKNOWN").astype(str).str.strip()
-    out["trade_date"] = pd.to_datetime(out["trade_date"], errors="raise").dt.strftime("%Y-%m-%d")
+    if out.empty:
+        return out.copy()
 
-    out["rating"] = out["rating"].fillna("UNKNOWN").astype(str).str.strip()
-    out.loc[out["rating"] == "", "rating"] = "UNKNOWN"
+    out["bond_id"] = out["bond_id"].where(out["bond_id"].notna(), "BOND_UNKNOWN").astype(str).str.strip()
+    out.loc[out["bond_id"].str.lower().isin(_NULL_STRINGS), "bond_id"] = "BOND_UNKNOWN"
 
-    out["sector"] = out["sector"].fillna("UNKNOWN").astype(str).str.strip()
-    out.loc[out["sector"] == "", "sector"] = "UNKNOWN"
+    out["trade_date"] = _parse_trade_dates(out["trade_date"])
+
+    if "rating" not in out.columns:
+        out["rating"] = "UNKNOWN"
+    else:
+        out["rating"] = _normalize_rating_labels(out["rating"])
+
+    if "sector" not in out.columns:
+        out["sector"] = "UNKNOWN"
+    else:
+        out["sector"] = out["sector"].where(out["sector"].notna(), "").astype(str).str.strip()
+        out.loc[out["sector"].str.lower().isin(_NULL_STRINGS), "sector"] = "UNKNOWN"
 
     if "issuer_id" not in out.columns:
         out["issuer_id"] = "ISS_UNKNOWN"
     else:
-        out["issuer_id"] = out["issuer_id"].fillna("ISS_UNKNOWN").astype(str)
+        out["issuer_id"] = out["issuer_id"].where(out["issuer_id"].notna(), "ISS_UNKNOWN").astype(str)
 
     if "face_value" not in out.columns:
         out["face_value"] = 100.0
-    out["face_value"] = pd.to_numeric(out["face_value"], errors="raise").fillna(100.0).clip(lower=1e-6)
+    out["face_value"] = _parse_numeric_series(out["face_value"]).replace([np.inf, -np.inf], np.nan)
+    out["face_value"] = out["face_value"].fillna(100.0).clip(lower=1e-6)
 
     if "freq" not in out.columns:
         out["freq"] = 2
-    out["freq"] = pd.to_numeric(out["freq"], errors="raise").fillna(2).astype(int)
+    freq_parsed = _parse_numeric_series(out["freq"]).replace([np.inf, -np.inf], np.nan).fillna(2).round().astype(int)
+    out["freq"] = freq_parsed.where(freq_parsed.isin(VALID_FREQUENCIES), 2)
 
-    out["coupon_rate"] = pd.to_numeric(out["coupon_rate"], errors="raise").clip(lower=0.0)
-    out["years_to_maturity"] = pd.to_numeric(out["years_to_maturity"], errors="raise").clip(lower=1e-3)
-    out["govt_yield"] = pd.to_numeric(out["govt_yield"], errors="raise").clip(lower=-0.05, upper=0.50)
+    coupon_num, coupon_pct_mask = _parse_numeric_with_pct_mask(out["coupon_rate"])
+    coupon_num = coupon_num.replace([np.inf, -np.inf], np.nan)
+    out["coupon_rate"] = (
+        _normalize_rate_units(coupon_num, pct_threshold=1.0, explicit_pct_mask=coupon_pct_mask)
+        .fillna(0.0)
+        .clip(lower=0.0, upper=1.0)
+    )
+
+    ttm_num = _parse_numeric_series(out["years_to_maturity"]).replace([np.inf, -np.inf], np.nan)
+    ttm_fallback = float(ttm_num.median()) if ttm_num.notna().any() else 5.0
+    out["years_to_maturity"] = ttm_num.fillna(ttm_fallback).clip(lower=1e-3, upper=100.0)
+
+    if "govt_yield" not in out.columns:
+        out["govt_yield"] = 0.065
+    else:
+        govt_num, govt_pct_mask = _parse_numeric_with_pct_mask(out["govt_yield"])
+        govt_num = govt_num.replace([np.inf, -np.inf], np.nan)
+        govt_norm = _normalize_rate_units(govt_num, pct_threshold=0.50, explicit_pct_mask=govt_pct_mask)
+        govt_fallback = float(govt_norm.median()) if govt_norm.notna().any() else 0.065
+        out["govt_yield"] = govt_norm.fillna(govt_fallback).clip(lower=-0.05, upper=0.50)
 
     # Conservative defaults for missing liquidity proxies -> treated as stale/illiquid.
-    out["days_since_last_trade"] = (
-        pd.to_numeric(out["days_since_last_trade"], errors="coerce").fillna(60.0).clip(lower=0.0, upper=365.0)
-    )
+    if "days_since_last_trade" not in out.columns:
+        out["days_since_last_trade"] = 60.0
+    else:
+        days_num = _parse_numeric_series(out["days_since_last_trade"]).replace([np.inf, -np.inf], np.nan)
+        out["days_since_last_trade"] = days_num.fillna(60.0).clip(lower=0.0, upper=365.0)
+
     if "issue_size_cr" not in out.columns:
         out["issue_size_cr"] = 250.0
     else:
-        out["issue_size_cr"] = pd.to_numeric(out["issue_size_cr"], errors="coerce").fillna(250.0).clip(lower=1.0)
+        issue_num = _parse_numeric_series(out["issue_size_cr"]).replace([np.inf, -np.inf], np.nan)
+        out["issue_size_cr"] = issue_num.fillna(250.0).clip(lower=1.0)
 
     if "avg_daily_volume_lakhs" not in out.columns:
         out["avg_daily_volume_lakhs"] = 5.0
     else:
-        out["avg_daily_volume_lakhs"] = (
-            pd.to_numeric(out["avg_daily_volume_lakhs"], errors="coerce").fillna(5.0).clip(lower=0.01)
-        )
+        vol_num = _parse_numeric_series(out["avg_daily_volume_lakhs"]).replace([np.inf, -np.inf], np.nan)
+        out["avg_daily_volume_lakhs"] = vol_num.fillna(5.0).clip(lower=0.01)
 
     if "bid_ask_bps" not in out.columns:
         out["bid_ask_bps"] = 5.0 + 0.5 * out["days_since_last_trade"]
     else:
         fallback_ba = 5.0 + 0.5 * out["days_since_last_trade"]
-        out["bid_ask_bps"] = pd.to_numeric(out["bid_ask_bps"], errors="coerce").fillna(fallback_ba).clip(lower=0.5)
+        ba_num = _parse_numeric_series(out["bid_ask_bps"]).replace([np.inf, -np.inf], np.nan)
+        out["bid_ask_bps"] = ba_num.fillna(fallback_ba).clip(lower=0.5)
+
+    if "credit_spread_bps" in out.columns:
+        out["credit_spread_bps"] = _parse_numeric_series(out["credit_spread_bps"]).replace([np.inf, -np.inf], np.nan)
+    if "true_price" in out.columns:
+        out["true_price"] = _parse_numeric_series(out["true_price"]).replace([np.inf, -np.inf], np.nan)
 
     return out.sort_values(["trade_date", "bond_id"], kind="mergesort").reset_index(drop=True)
 
 
 def load_bond_csv(csv_path: str | Path) -> pd.DataFrame:
-    """Load an external CSV file of bond observations and validate its schema."""
-    path = Path(csv_path)
-    if not path.exists():
-        raise FileNotFoundError(f"Bond CSV not found: {path}")
-    raw_df = pd.read_csv(path)
+    """Load an external CSV file or HTTPS URL of bond observations and validate its schema."""
+    source = str(csv_path)
+    if not source.startswith(("http://", "https://")):
+        path = Path(source)
+        if not path.exists():
+            raise FileNotFoundError(f"Bond CSV not found: {path}")
+    raw_df = pd.read_csv(source)
     return validate_and_prepare_bond_df(raw_df)

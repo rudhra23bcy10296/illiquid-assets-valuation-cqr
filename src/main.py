@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import time
 from pathlib import Path
 
@@ -41,12 +42,47 @@ def split_chronological(
     return train_df, cal_df, test_df
 
 
+def resolve_input_csvs(
+    csv_path: str | None,
+    input_dir: str | Path,
+    use_input: bool,
+    synthetic: bool,
+) -> list[str]:
+    """Decide which CSV paths (if any) to score, without blocking non-interactive runs."""
+    if csv_path is not None:
+        return [csv_path]
+    if synthetic:
+        return []
+
+    dir_path = Path(input_dir)
+    if not dir_path.exists():
+        return []
+
+    found = sorted(dir_path.glob("*.csv"))
+    if not found:
+        return []
+
+    if use_input:
+        return [str(p) for p in found]
+
+    # Only prompt when an interactive human terminal is attached; never hang headless runs.
+    if sys.stdin.isatty():
+        names = ", ".join(p.name for p in found)
+        answer = input(f"Found CSV(s) in {dir_path}/ [{names}]. Run on these CSV(s)? [y/N]: ").strip().lower()
+        if answer in ("y", "yes"):
+            return [str(p) for p in found]
+
+    return []
+
+
 def run_pipeline(
     csv_path: str | None = None,
+    train_csv_path: str | None = None,
     n_days: int = 180,
     bonds_per_day: int = 30,
     seed: int = 42,
     output_dir: str | Path = "outputs",
+    preds_filename: str = "predictions.csv",
 ) -> dict[str, object]:
     """Train, calibrate, evaluate, and export predictions & charts."""
     t_start = time.perf_counter()
@@ -65,21 +101,32 @@ def run_pipeline(
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
-    # Self-split only when input has enough chronological dates and rows;
-    # small or unlabeled external CSVs train/calibrate on the reference market first.
-    can_self_split = (
-        "credit_spread_bps" in raw_df.columns
-        and raw_df["trade_date"].nunique() >= 15
-        and len(raw_df) >= 60
-    )
-    if can_self_split:
+    # External CSVs always score 100% of their rows; if --train-csv is provided, train & calibrate
+    # directly on that external historical tape instead of the synthetic reference market.
+    if csv_path is None:
         train_df, cal_df, target_df = split_chronological(raw_df)
-        has_ground_truth = "true_price" in target_df.columns
     else:
-        ref_df = generate_synthetic_bond_market(n_days=n_days, bonds_per_day=bonds_per_day, seed=seed)
-        train_df, cal_df, _ = split_chronological(ref_df)
+        if train_csv_path is not None:
+            hist_df = load_bond_csv(train_csv_path)
+            if "credit_spread_bps" not in hist_df.columns:
+                raise ValueError("--train-csv must contain 'credit_spread_bps'.")
+            unique_hist = hist_df["trade_date"].unique()
+            cut = max(int(round(len(unique_hist) * 0.75)), 1)
+            train_dates = set(unique_hist[:cut])
+            train_df = hist_df[hist_df["trade_date"].isin(train_dates)].reset_index(drop=True)
+            cal_df = hist_df[~hist_df["trade_date"].isin(train_dates)].reset_index(drop=True)
+            if cal_df.empty:
+                cal_df = train_df
+        else:
+            ref_df = generate_synthetic_bond_market(n_days=n_days, bonds_per_day=bonds_per_day, seed=seed)
+            train_df, cal_df, _ = split_chronological(ref_df)
         target_df = raw_df
-        has_ground_truth = "credit_spread_bps" in target_df.columns and "true_price" in target_df.columns
+
+    has_ground_truth = (
+        not target_df.empty
+        and "true_price" in target_df.columns
+        and bool(target_df["true_price"].notna().all())
+    )
 
     t_fit_start = time.perf_counter()
     model = IlliquidBondValuationModel(seed=seed)
@@ -91,7 +138,7 @@ def run_pipeline(
     inf_seconds = max(time.perf_counter() - t_inf_start, 1e-9)
     bonds_per_sec = len(target_df) / inf_seconds
 
-    preds_csv = out_path / "predictions.csv"
+    preds_csv = out_path / preds_filename
     preds_df.to_csv(preds_csv, index=False)
 
     print("=" * 72)
@@ -103,14 +150,18 @@ def run_pipeline(
     print(f"Inference Speed  : {bonds_per_sec:,.0f} bonds/sec ({inf_seconds * 1000:.2f} ms total)")
 
     metrics: dict[str, object] = {}
-    if has_ground_truth and "true_price" in target_df.columns:
+    if has_ground_truth:
         metrics = evaluate_predictions(target_df, preds_df, model.confidence_levels)
         plots = save_diagnostic_plots(target_df, preds_df, metrics, out_path)
         print("-" * 72)
+        spread_str = (
+            f"Spread MAE = {metrics['spread_mae_bps']:.2f} bps"
+            if pd.notna(metrics["spread_mae_bps"])
+            else "Spread MAE = N/A (price-only CSV)"
+        )
         print(
             f"Point Accuracy   : Price MAE = {metrics['price_mae']:.4f} | "
-            f"Price RMSE = {metrics['price_rmse']:.4f} | "
-            f"Spread MAE = {metrics['spread_mae_bps']:.2f} bps"
+            f"Price RMSE = {metrics['price_rmse']:.4f} | {spread_str}"
         )
         print("-" * 72)
         print(f"{'Level':>7} | {'Target':>7} | {'Empirical':>9} | {'Avg Width':>9} | {'Liquid W':>9} | {'Illiquid W':>10}")
@@ -122,19 +173,21 @@ def run_pipeline(
         print("-" * 72)
         print(f"Saved Outputs    : {preds_csv}, " + ", ".join(str(p) for p in plots))
     else:
-        print(f"Saved Outputs    : {preds_csv} (no ground-truth labels in external CSV)")
+        print(f"Saved Outputs    : {preds_csv} (0 rows or no ground-truth price column)")
 
-    print("-" * 72)
-    sample_cols = [
-        "bond_id",
-        "rating",
-        "days_since_last_trade",
-        "price_low_90",
-        "pred_price",
-        "price_high_90",
-    ]
-    print("Sample Predictions (first 5 scored bonds):")
-    print(preds_df[sample_cols].head(5).to_string(index=False))
+    if not preds_df.empty:
+        print("-" * 72)
+        sample_cols = [
+            "bond_id",
+            "rating",
+            "days_since_last_trade",
+            "price_low_90",
+            "pred_price",
+            "price_high_90",
+        ]
+        print("Sample Predictions (first 5 scored bonds):")
+        print(preds_df[sample_cols].head(5).to_string(index=False))
+
     print(f"Total Runtime    : {time.perf_counter() - t_start:.2f} s")
     print("=" * 72)
     return {"metrics": metrics, "fit_seconds": fit_seconds, "bonds_per_sec": bonds_per_sec}
@@ -144,20 +197,45 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Run illiquid fixed-income valuation and conformal uncertainty calibration."
     )
-    parser.add_argument("--csv", type=str, default=None, help="Optional path to unseen bond CSV.")
+    parser.add_argument("--csv", type=str, default=None, help="Optional path or HTTPS URL to unseen bond CSV.")
+    parser.add_argument("--train-csv", type=str, default=None, help="Optional labeled historical CSV for training/calibration.")
+    parser.add_argument("--input-dir", type=str, default="input", help="Folder scanned for optional CSVs (default: input).")
+    parser.add_argument("--use-input", action="store_true", help="Automatically score all CSVs in input/ without prompting.")
+    parser.add_argument("--synthetic", action="store_true", help="Ignore input/ and run the built-in synthetic benchmark.")
     parser.add_argument("--n-days", type=int, default=180, help="Synthetic trading days (default: 180).")
     parser.add_argument("--bonds-per-day", type=int, default=30, help="Bonds per day (default: 30).")
     parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42).")
     parser.add_argument("--output-dir", type=str, default="outputs", help="Directory for CSV & PNG outputs.")
     args = parser.parse_args()
 
-    run_pipeline(
+    selected_csvs = resolve_input_csvs(
         csv_path=args.csv,
-        n_days=args.n_days,
-        bonds_per_day=args.bonds_per_day,
-        seed=args.seed,
-        output_dir=args.output_dir,
+        input_dir=args.input_dir,
+        use_input=args.use_input,
+        synthetic=args.synthetic,
     )
+
+    if not selected_csvs:
+        run_pipeline(
+            csv_path=None,
+            n_days=args.n_days,
+            bonds_per_day=args.bonds_per_day,
+            seed=args.seed,
+            output_dir=args.output_dir,
+        )
+        return
+
+    for idx, csv_item in enumerate(selected_csvs):
+        out_name = "predictions.csv" if len(selected_csvs) == 1 else f"{Path(csv_item).stem}_predictions.csv"
+        run_pipeline(
+            csv_path=csv_item,
+            train_csv_path=args.train_csv,
+            n_days=args.n_days,
+            bonds_per_day=args.bonds_per_day,
+            seed=args.seed,
+            output_dir=args.output_dir,
+            preds_filename=out_name,
+        )
 
 
 if __name__ == "__main__":

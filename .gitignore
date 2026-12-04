@@ -8,8 +8,9 @@ __pycache__/
 dist/
 build/
 
-# Generated runtime artifacts
+# Generated runtime artifacts & local test CSV drops
 outputs/
+input/*.csv
 
 # Local planning & study notes (delete folder before final submission if desired)
 _local_notes/

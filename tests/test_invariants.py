@@ -6,11 +6,13 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 
+from src.bond_math import price_bond, price_bonds_vectorized
 from src.data import generate_synthetic_bond_market, validate_and_prepare_bond_df
-from src.evaluate import evaluate_predictions
+from src.evaluate import evaluate_predictions, save_diagnostic_plots
 from src.features import TimeSafeFeatureBuilder
-from src.main import run_pipeline, split_chronological
+from src.main import resolve_input_csvs, run_pipeline, split_chronological
 from src.model import IlliquidBondValuationModel
 
 
@@ -187,3 +189,191 @@ def test_single_date_labeled_csv_and_missing_metadata_edge_case(tmp_path: Path) 
     assert len(preds_out) == 2
     assert np.all(preds_out["price_low_95"] > 0.0)
     assert "price_mae" in result["metrics"]
+
+
+def test_stress_empty_csv_percent_units_aliases_and_mixed_frequencies(tmp_path: Path) -> None:
+    """Stress test: 0-row CSV, percent rates, string '%'/'N/A', aliases, maturity_date, freq=0/12."""
+    # 1. Empty 0-row CSV must return empty predictions without ValueError.
+    empty_csv = tmp_path / "empty.csv"
+    pd.DataFrame(
+        columns=[
+            "bond_id",
+            "trade_date",
+            "rating",
+            "sector",
+            "coupon_rate",
+            "years_to_maturity",
+            "govt_yield",
+            "days_since_last_trade",
+        ]
+    ).to_csv(empty_csv, index=False)
+    out_empty = tmp_path / "out_empty"
+    run_pipeline(csv_path=str(empty_csv), n_days=40, bonds_per_day=15, seed=42, output_dir=out_empty)
+    assert len(pd.read_csv(out_empty / "predictions.csv")) == 0
+
+    # 2. Messy CSV with aliases, percent-scale rates, 'N/A', '%', DD-MM-YYYY dates, freq=0/12, price-only eval.
+    messy_csv = tmp_path / "messy.csv"
+    pd.DataFrame(
+        {
+            "isin": ["IN001", "IN002", "IN003"],
+            "date": ["15-08-2026", "2026-08-16", "08/17/2026"],
+            "credit_rating": ["AAA", "NR", "BBB"],
+            "industry": ["Banking", "NBFC", "Infrastructure"],
+            "coupon": ["8.5%", "N/A", "7.25"],
+            "maturity_date": ["2031-08-15", "2029-08-16", "2030-08-17"],
+            "gsec_yield": [7.0, None, "6.85%"],
+            "staleness": [1, None, 45],
+            "freq": [12, 0, 2],
+            "market_price": [103.5, 81.0, 96.2],
+        }
+    ).to_csv(messy_csv, index=False)
+
+    out_messy = tmp_path / "out_messy"
+    res = run_pipeline(csv_path=str(messy_csv), n_days=40, bonds_per_day=15, seed=42, output_dir=out_messy)
+    preds_messy = pd.read_csv(out_messy / "predictions.csv")
+    assert len(preds_messy) == 3
+    assert np.all(preds_messy["price_low_95"] > 0.0)
+    assert np.all(preds_messy["price_low_90"] <= preds_messy["pred_price"])
+    assert np.all(preds_messy["pred_price"] <= preds_messy["price_high_90"])
+    # Percent units normalized properly -> price stays near par (~75-115), never ~1500+.
+    assert preds_messy["pred_price"].max() < 150.0
+    assert "price_mae" in res["metrics"]
+
+
+def test_mixed_freq_vectorized_matches_scalar_and_handles_empty() -> None:
+    """Mixed frequency array (0, 1, 2, 4, 12) matches scalar reference; empty returns empty."""
+    assert price_bonds_vectorized(100.0, np.array([]), np.array([]), np.array([]), np.array([])).size == 0
+
+    freqs = np.array([0, 1, 2, 4, 12])
+    coupons = np.array([0.0, 0.075, 0.08, 0.085, 0.09])
+    mats = np.array([3.5, 4.0, 5.25, 2.75, 6.1])
+    govs = np.full(5, 0.065)
+    spreads = np.array([100.0, 150.0, 200.0, 250.0, 300.0])
+    vec = price_bonds_vectorized(100.0, coupons, mats, govs, spreads, freq=freqs)
+    sca = np.array(
+        [price_bond(100.0, c, m, g, s, freq=int(f)) for c, m, g, s, f in zip(coupons, mats, govs, spreads, freqs)]
+    )
+    assert np.allclose(vec, sca, atol=1e-9)
+
+
+def test_input_folder_resolution_flags(tmp_path: Path) -> None:
+    """Verify --use-input, --synthetic, and --csv resolution without blocking."""
+    in_dir = tmp_path / "input"
+    in_dir.mkdir()
+    sample = in_dir / "custom.csv"
+    sample.write_text("bond_id\nB1\n", encoding="utf-8")
+
+    assert resolve_input_csvs(None, in_dir, use_input=True, synthetic=False) == [str(sample)]
+    assert resolve_input_csvs(None, in_dir, use_input=True, synthetic=True) == []
+    assert resolve_input_csvs("explicit.csv", in_dir, use_input=True, synthetic=False) == ["explicit.csv"]
+
+
+def test_auditor_edge_cases_dates_na_duplicates_and_full_csv_scoring(tmp_path: Path) -> None:
+    """Verify every edge case uncovered during the independent adversarial audit."""
+    # 1. Missing trade_date must fail loudly rather than leaking float NaN into sorting.
+    bad_date_df = pd.DataFrame(
+        {
+            "bond_id": ["B1", "B2"],
+            "trade_date": ["2026-01-01", None],
+            "rating": ["AA", "A"],
+            "sector": ["Banking", "NBFC"],
+            "coupon_rate": [0.08, 0.09],
+            "years_to_maturity": [3.0, 4.0],
+            "govt_yield": [0.065, 0.066],
+            "days_since_last_trade": [2, 10],
+        }
+    )
+    with pytest.raises(ValueError, match="trade_date"):
+        validate_and_prepare_bond_df(bad_date_df)
+
+    # 2. Sub-1% rates inside a percentage-scale CSV + lowercase ratings + pd.NA string dtype.
+    mixed_pct_df = pd.DataFrame(
+        {
+            "bond_id": ["B1", "B2", "B3"],
+            "trade_date": ["2026-01-01", "2026-01-02", "2026-01-03"],
+            "rating": ["aaa", "bbb+", "nr"],
+            "sector": ["Banking", "NBFC", "Energy"],
+            "coupon_rate": pd.Series(["8.5%", pd.NA, "0.75"], dtype="string"),
+            "years_to_maturity": [3.0, 4.0, 5.0],
+            "govt_yield": [6.5, 6.8, 0.45],
+            "days_since_last_trade": [1, 5, 10],
+        }
+    )
+    cleaned = validate_and_prepare_bond_df(mixed_pct_df)
+    assert list(cleaned["rating"]) == ["AAA", "BBB+", "UNKNOWN"]
+    assert np.isclose(cleaned.loc[2, "coupon_rate"], 0.0075)
+    assert np.isclose(cleaned.loc[2, "govt_yield"], 0.0045)
+
+    # 3. Duplicate DataFrame indices in fit_transform must not duplicate feature rows.
+    df = generate_synthetic_bond_market(n_days=20, bonds_per_day=10, n_issuers=12, seed=5)
+    dup_train = df.iloc[:20].copy()
+    dup_train.index = [0] * 10 + [1] * 10
+    feats = TimeSafeFeatureBuilder().fit_transform(dup_train)
+    assert len(feats) == 20
+
+    # 4. NaN credit_spread_bps in train or cal must raise explicit ValueError.
+    tr, cal, _ = split_chronological(df)
+    bad_cal = cal.copy()
+    bad_cal.iloc[0, bad_cal.columns.get_loc("credit_spread_bps")] = np.nan
+    with pytest.raises(ValueError, match="credit_spread_bps"):
+        IlliquidBondValuationModel(seed=5, max_iter=30).fit(tr, bad_cal)
+
+    # 5. Labeled external CSV with >= 60 rows & >= 15 dates must still score ALL rows.
+    ext_csv = tmp_path / "ext_100.csv"
+    df.iloc[:100].to_csv(ext_csv, index=False)
+    out_ext = tmp_path / "out_ext"
+    run_pipeline(csv_path=str(ext_csv), n_days=40, bonds_per_day=15, seed=42, output_dir=out_ext)
+    assert len(pd.read_csv(out_ext / "predictions.csv")) == 100
+
+    # 6. Custom confidence levels plot cleanly + extreme freq=0 bond never underflows to 0.0.
+    model_custom = IlliquidBondValuationModel(confidence_levels=(0.75, 0.95), seed=5, max_iter=40).fit(tr, cal)
+    preds_custom = model_custom.predict(cal)
+    ev_custom = evaluate_predictions(cal, preds_custom, model_custom.confidence_levels)
+    saved = save_diagnostic_plots(cal, preds_custom, ev_custom, tmp_path / "plots_custom")
+    assert len(saved) == 2
+    assert price_bond(100.0, 0.0, 5000.0, 0.50, 5000.0, freq=0) > 0.0
+
+
+def test_second_auditor_round_pct_suffix_yyyymmdd_scalar_and_distressed(tmp_path: Path) -> None:
+    """Verify explicit '%' suffix, YYYYMMDD int dates, 0-D scalar pricer, distressed ratings, --train-csv."""
+    # 1. Explicit '%' suffix on sub-1% rates + integer YYYYMMDD dates.
+    df_pct = pd.DataFrame(
+        {
+            "bond_id": ["B1", "B2"],
+            "trade_date": [20260115, 20260116],
+            "rating": ["CCC", "D"],
+            "sector": ["RealEstate", "NBFC"],
+            "coupon_rate": ["0.50%", "0.75%"],
+            "years_to_maturity": [3.0, 4.0],
+            "govt_yield": ["0.25%", "0.40%"],
+            "days_since_last_trade": [5, 20],
+        }
+    )
+    cleaned = validate_and_prepare_bond_df(df_pct)
+    assert list(cleaned["trade_date"]) == ["2026-01-15", "2026-01-16"]
+    assert np.allclose(cleaned["coupon_rate"], [0.005, 0.0075])
+    assert np.allclose(cleaned["govt_yield"], [0.0025, 0.0040])
+
+    # 2. Distressed ratings rank strictly riskier than B (11.0).
+    from src.features import _encode_rating_rank
+
+    ranks = _encode_rating_rank(cleaned["rating"])
+    assert np.all(ranks >= 12.0)
+
+    # 3. 0-D scalar inputs to price_bonds_vectorized & freq>0 underflow guard.
+    vec_scalar = price_bonds_vectorized(100.0, 0.08, 5.0, 0.065, 150.0, freq=2)
+    assert vec_scalar.shape == (1,) and np.isclose(vec_scalar[0], 100.0)
+    assert price_bond(100.0, 0.0, 100.0, 10.0, 5000.0, freq=12) > 0.0
+
+    # 4. Empty coverage dict in save_diagnostic_plots returns cleanly without IndexError.
+    assert save_diagnostic_plots(cleaned, cleaned, {"coverage": {}}, tmp_path / "empty_plots") == []
+
+    # 5. --train-csv trains on external historical CSV and scores target CSV.
+    hist_df = generate_synthetic_bond_market(n_days=20, bonds_per_day=10, n_issuers=12, seed=8)
+    train_csv = tmp_path / "hist_train.csv"
+    eval_csv = tmp_path / "ext_eval.csv"
+    hist_df.iloc[:150].to_csv(train_csv, index=False)
+    hist_df.iloc[150:170].drop(columns=["credit_spread_bps", "true_price"]).to_csv(eval_csv, index=False)
+    out_train = tmp_path / "out_train_csv"
+    run_pipeline(csv_path=str(eval_csv), train_csv_path=str(train_csv), seed=8, output_dir=out_train)
+    assert len(pd.read_csv(out_train / "predictions.csv")) == 20

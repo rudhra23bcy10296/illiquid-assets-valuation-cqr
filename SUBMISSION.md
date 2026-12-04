@@ -5,49 +5,49 @@
 **Target Commit Hash:** [Pending final freeze – exact SHA before Sunday 2:00 PM IST]
 
 ## 1. Problem Definition
-Illiquid corporate bonds often go 30–90 days without trading, leaving market marks stale. A single point price hides liquidation and model uncertainty, whereas naive intervals either undercover during credit stress or produce invalid negative prices. Yubi requires an inference engine producing both fair price estimates and calibrated, liquidity-aware confidence intervals (`80%`, `90%`, `95%`) that generalize to unseen bonds without look-ahead bias.
+Illiquid corporate bonds often go 30–90 days without trading, leaving marks stale. Point prices hide liquidation and model uncertainty, while naive intervals undercover during credit stress or invert below zero. Yubi needs an inference engine outputting fair prices plus calibrated, liquidity-aware confidence intervals (`80%`, `90%`, `95%`) without look-ahead bias.
 
 ## 2. Solution Approach with Usecase
-The offline CLI pipeline (`python -m src.main`) runs end-to-end for risk-desk valuation:
-1. **Ingest:** Generate a multi-regime corporate bond market or load any external CSV (`bond_id`, `trade_date`, `rating`, `sector`, `coupon_rate`, `years_to_maturity`, `govt_yield`, `days_since_last_trade`), safely sanitizing missing fields.
-2. **Causal Features:** Compute strictly prior-date (`date < t`) peer spreads and a liquidity-staleness scale factor.
-3. **Predict & Calibrate:** Estimate credit spread (bps) quantiles, calibrate finite-sample conformal margins on a chronological calibration set, and map spreads via discounted cash flows into nested price bounds (`price_low`, `pred_price`, `price_high`).
+The offline CLI (`python -m src.main`) runs end-to-end:
+1. **Ingest:** Generate a multi-regime bond market or score any external CSV (`bond_id`, `trade_date`, `rating`, `sector`, `coupon_rate`, `years_to_maturity`, `govt_yield`, `days_since_last_trade`).
+2. **Causal Features:** Compute strictly prior-date (`date < t`) peer spreads and a liquidity scale factor.
+3. **Predict & Calibrate:** Estimate credit spread (bps) quantiles, calibrate conformal margins on a held-out chronological split, and convert spreads via discounted cash flows into positive price bounds (`price_low`, `pred_price`, `price_high`).
 
-**Trade-Off:** Predicting *credit spread* rather than raw price ensures valuations adapt automatically when benchmark government yields shift.
+**Trade-Off:** Modeling *credit spread* instead of raw price adapts automatically when risk-free yields move.
 
 ## 3. User Interface Design
-A clean CLI prints point accuracy, empirical vs. target coverage, liquid vs. illiquid interval widths, inference throughput, and sample bond predictions, while saving `outputs/predictions.csv`, `calibration_curve.png`, and `liquidity_uncertainty.png`.
+A clean CLI prints point error, empirical coverage, liquid vs. illiquid widths, throughput, and sample predictions, exporting `outputs/predictions.csv`, `calibration_curve.png`, and `liquidity_uncertainty.png`.
 
 ## 4. System Architecture & Technical Approach
-* **Deterministic Pricing (`src/bond_math.py`):** Vectorized discounted cash-flow (DCF) pricer maps `(govt_yield + credit_spread_bps, coupon, maturity)` to full present value, mathematically guaranteeing prices `> 0` and strict monotonicity in spread.
-* **Causal Features (`src/features.py`):** `TimeSafeFeatureBuilder` aggregates rating/sector peer spreads strictly over `date < t` during training and freezes lookup priors for calibration, test, and unseen CSV scoring.
-* **Spread Model & Weighted CQR (`src/model.py`):** `HistGradientBoostingRegressor` models point and quantile spreads, wrapped in **Liquidity-Scaled Recency-Weighted Conformalized Quantile Regression (CQR)** (`0.85` daily decay on `cal_df`) so stale bonds automatically receive wider bounds.
+* **Deterministic Pricing (`src/bond_math.py`):** Vectorized DCF pricer converts `(govt_yield + credit_spread_bps, coupon, maturity)` into full present value, guaranteeing prices `> 0` and monotonicity in spread.
+* **Causal Features (`src/features.py`):** `TimeSafeFeatureBuilder` aggregates peer spreads over `date < t` during training and freezes priors for inference without synthetic lookup tables.
+* **Weighted CQR (`src/model.py`):** `HistGradientBoostingRegressor` models point/quantile spreads, wrapped in **Liquidity-Scaled Recency-Weighted CQR** (`half_life_days = max(4.2, span_days / 8.5)` on `cal_df`) so stale bonds get wider bounds without double-counting heteroskedasticity.
 
 ## 5. Invariants, Concurrency & Edge Conditions
-Automated `pytest` tests (`17` checks) verify five core invariants:
-1. **Positivity & Finiteness:** All prices and bounds are finite and `> 0`.
-2. **Bound Ordering:** `price_low_p <= pred_price <= price_high_p` per bond.
-3. **Nested Confidence:** `95%` encloses `90%`, which encloses `80%`, enforced outward without shrinking coverage.
-4. **Zero Time Leakage:** Poisoning future training dates leaves earlier features unchanged; dropping test targets yields identical predictions.
-5. **Reproducibility:** Fixed seeds produce bit-for-bit identical outputs across Windows and Linux Docker.
+Automated `pytest` (`22` checks) proves five invariants:
+1. **Positivity:** All prices/bounds are finite and `> 0`.
+2. **Ordering:** `price_low_p <= pred_price <= price_high_p`.
+3. **Nesting:** `95%` encloses `90%`, enclosing `80%`.
+4. **Zero Leakage:** Future-date poisoning leaves earlier training features unchanged; dropping test targets yields identical predictions.
+5. **Reproducibility:** Identical outputs across Windows and Linux Docker.
 
-Stress tests cover `None`/unseen ratings (`"CC_UNSEEN"`), unseen sectors, missing liquidity proxies, zero-coupon bonds, and unlabeled CSVs.
+Stress tests cover `0`-row/single-date CSVs, `None`/lowercase/distressed ratings (`CCC`, `D`), aliases (`isin`, `coupon`, `ttm`, `maturity_date`), `%`-suffix & `YYYYMMDD` dates, `NaN` cells, `freq` in `{0,1,2,4,12}`, `--train-csv`, and duplicate indices.
 
 ## 6. Empirical Benchmarks & Performance Metrics
 **Environment:** Windows 10 (12 CPUs) & Linux Docker (`python:3.11.9-slim`), pinned `numpy==2.1.3`, `pandas==2.2.3`, `scikit-learn==1.5.2`, `scipy==1.14.1`.
 **1× Baseline (5,400 rows; Train/Cal/Test = 3,240/1,080/1,080; `seed=42`):**
-* **Accuracy:** Price MAE = `0.9693`, Price RMSE = `1.3433`, Spread MAE = `24.79 bps`.
-* **Coverage & Sharpness:** `80%` → `81.20%` (Liquid `2.97` vs. Illiquid `5.63`); `90%` → `91.57%` (`3.90` vs. `7.38`); `95%` → `93.89%` (`4.54` vs. `9.00`).
-* **Speed:** `3.89 s` fit+calibrate, `16,985 bonds/sec` inference (`4.18 s` total in Docker).
-* **10× Scale (54,000 rows):** `8.94 s` fit, `25,776 bonds/sec` inference, Price MAE = `0.9391`, `80%/90%/95%` coverage = `79.50% / 89.34% / 94.79%`.
+* **Accuracy:** Price MAE `1.0278`, RMSE `1.4140`, Spread MAE `26.09 bps`.
+* **Coverage & Width:** `80%` → `81.85%` (Liquid `3.24` vs. Illiquid `5.37`); `90%` → `90.74%` (`4.06` vs. `6.69`); `95%` → `94.54%` (`5.09` vs. `8.49`).
+* **Speed:** `6.18 s` fit+cal, `11,683 bonds/sec` inference.
+**10× Scale (54,000 rows):** `13.48 s` fit, `17,968 bonds/sec` inference, Price MAE `0.9543`, `80%/90%/95%` coverage `79.96% / 89.76% / 94.38%`.
 
 ## 7. Trade-Off Analysis & Scalability Limits
-* **Trade-Off:** Selected `HistGradientBoostingRegressor` + CQR over deep quantile networks for `< 4 s` CPU training, zero GPU dependency, and transparent calibration.
+* **Trade-Off:** `HistGradientBoostingRegressor` + CQR beats deep quantile nets on CPU speed (~6 s), zero GPU need, and interpretability.
 * **10×–100× Bottlenecks & Fixes:**
-  1. `fit()` trains 7 tree ensembles sequentially (`8.94 s` at 10×, ~95% of runtime); parallelize across cores via `joblib.Parallel` or use multi-quantile boosting.
-  2. `fit_transform()` uses a Python day-slice loop (`0.022 s -> 0.139 s` at 10×); replace with vectorized `groupby().cumsum()`.
-  3. `price_bonds_vectorized()` allocates a dense `(N, max_n)` matrix; chunk batches or use closed-form annuity formulas (`O(1)` memory) at `1M+` bonds.
+  1. Sequential 7-model `fit()` (`13.48 s` at 10×); parallelize with `joblib.Parallel` or multi-quantile boosting.
+  2. Python day-slice loop in `fit_transform()`; replace with vectorized `groupby().cumsum()`.
+  3. Dense `(N, max_n)` matrix in `price_bonds_vectorized()`; chunk batches or use closed-form annuities at `1M+` bonds.
 
 ## 8. AI Assistance Audit Log (Mandatory)
-* **Tools Used:** Antigravity AI coding assistant (Gemini) for modular scaffolding, invariant tests, and diagnostics.
-* **Flaw Diagnosed & Fixed:** The initial CQR calibrator used unweighted split quantiles assuming exchangeability across `cal_df`. Under our chronological stress-regime shift, out-of-sample coverage dropped (`72.04%` at 80%, `84.17%` at 90%, `91.57%` at 95%). An initial attempt updating `TimeSafeFeatureBuilder` priors on `cal_df` *after* calibration worsened MAE (`0.969 -> 1.012`) due to calibration/test feature mismatch. Removing that mutation and switching to **Recency-Weighted Conformal Quantiles** (`0.85` daily decay) restored calibration (`81.20% / 91.57% / 93.89%`) without leakage.
+* **Tools Used:** Antigravity AI coding assistant (Gemini) for scaffolding, tests, and adversarial review.
+* **Flaw Diagnosed & Fixed:** Initial unweighted CQR assumed exchangeability across `cal_df`, undercovering (`72.04% / 84.17% / 91.57%`) under stress regimes. **Calendar-day Recency-Weighted CQR** restored calibration (`81.85% / 90.74% / 94.54%`). Two adversarial audits also caught synthetic spread priors in `src/features.py`, liquidity double-counting, `NaN` `trade_date` crashes, and `0.50%` parsing bugs—all resolved and regression-tested.

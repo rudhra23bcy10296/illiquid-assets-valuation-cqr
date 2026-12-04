@@ -18,5 +18,6 @@ RUN pip install --no-cache-dir \
 
 COPY src/ ./src/
 COPY tests/ ./tests/
+COPY input/ ./input/
 
 CMD ["python", "-m", "src.main"]
