@@ -239,7 +239,7 @@ class IlliquidBondValuationModel:
         coupons = df["coupon_rate"].to_numpy(dtype=np.float64)
         maturities = df["years_to_maturity"].to_numpy(dtype=np.float64)
         gov_y = df["govt_yield"].to_numpy(dtype=np.float64)
-        freqs = df["freq"].to_numpy(dtype=np.int64) if "freq" in df.columns else 2
+        freqs = df["freq"].to_numpy() if "freq" in df.columns else 2
 
         out = pd.DataFrame(
             {

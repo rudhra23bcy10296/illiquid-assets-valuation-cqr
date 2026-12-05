@@ -32,7 +32,7 @@ def compute_peer_baseline_metrics(
     coupons = test_df["coupon_rate"].to_numpy(dtype=np.float64)
     maturities = test_df["years_to_maturity"].to_numpy(dtype=np.float64)
     gov_y = test_df["govt_yield"].to_numpy(dtype=np.float64)
-    freqs = test_df["freq"].to_numpy(dtype=np.int64) if "freq" in test_df.columns else 2
+    freqs = test_df["freq"].to_numpy() if "freq" in test_df.columns else 2
 
     base_prices = price_bonds_vectorized(
         faces, coupons, maturities, gov_y, peer_rating_spreads_bps, freq=freqs

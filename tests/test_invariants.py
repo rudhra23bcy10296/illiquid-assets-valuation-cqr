@@ -542,3 +542,28 @@ def test_mondrian_bucket_calibration_and_html_report(tmp_path: Path) -> None:
     assert "Peer-Avg Baseline" in html_text
     assert "data:image/png;base64," in html_text
     assert res["metrics"]["bucket_coverage"][90]["illiquid"]["count"] > 0
+
+
+def test_yyyymmdd_maturity_date_derivation_and_direct_predict_freq_guard() -> None:
+    """Verify YYYYMMDD dates paired with maturity_date do not become 1970 epoch-ns."""
+    raw = pd.DataFrame(
+        {
+            "asset_id": ["A1", "A2"],
+            "trade_date": [20260602, "2026-06-03"],
+            "maturity_date": ["2029-12-02", 20300603],
+            "coupon_rate": ["8.0%", 0.075],
+            "rating": ["AA", "BBB"],
+        }
+    )
+    clean = validate_and_prepare_bond_df(raw)
+    assert clean["trade_date"].tolist() == ["2026-06-02", "2026-06-03"]
+    assert 3.4 <= float(clean["years_to_maturity"].iloc[0]) <= 3.6
+    assert 3.9 <= float(clean["years_to_maturity"].iloc[1]) <= 4.1
+
+    syn = generate_synthetic_bond_market(n_days=25, bonds_per_day=10, seed=42)
+    tr, cal, te = split_chronological(syn)
+    m = IlliquidBondValuationModel(seed=42).fit(tr, cal)
+    bad = te.iloc[:2].copy()
+    bad["freq"] = 2.5
+    with pytest.raises(ValueError, match="freq"):
+        m.predict(bad)

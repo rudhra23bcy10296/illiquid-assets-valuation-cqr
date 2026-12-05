@@ -276,8 +276,8 @@ def _apply_column_aliases(df: pd.DataFrame) -> pd.DataFrame:
     if "years_to_maturity" not in out.columns and "maturitydate" in norm_to_orig:
         mat_col = norm_to_orig["maturitydate"]
         if "trade_date" in out.columns:
-            td = pd.to_datetime(out["trade_date"], format="mixed", errors="coerce")
-            md = pd.to_datetime(out[mat_col], format="mixed", errors="coerce")
+            td = _coerce_date_series(out["trade_date"], errors="coerce")
+            md = _coerce_date_series(out[mat_col], errors="coerce")
             out["years_to_maturity"] = (md - td).dt.days / 365.25
 
     return out
@@ -322,23 +322,44 @@ def _normalize_rate_units(
     return pd.Series(arr, index=values.index)
 
 
+def _coerce_date_series(series: pd.Series, errors: str = "raise") -> pd.Series:
+    """Parse string, mixed, or YYYYMMDD numeric dates into Timestamps without epoch-ns bugs."""
+    if series.empty:
+        return pd.to_datetime(series, errors=errors)
+
+    valid_mask = series.notna()
+    str_vals = pd.Series("", index=series.index, dtype="object")
+    if valid_mask.any():
+        cleaned = (
+            series[valid_mask]
+            .astype(str)
+            .str.strip()
+            .str.replace(r"^(\d{8})\.0+$", r"\1", regex=True)
+        )
+        cleaned = cleaned.mask(cleaned.str.lower().isin(_NULL_STRINGS), "")
+        str_vals.loc[valid_mask] = cleaned
+
+    non_empty = str_vals != ""
+    if not non_empty.any():
+        if errors == "raise":
+            raise ValueError("trade_date contains missing/NaN values and cannot be ordered chronologically.")
+        return pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns]")
+
+    ymd_mask = non_empty & str_vals.str.fullmatch(r"\d{8}")
+    parsed = pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns]")
+    if ymd_mask.any():
+        parsed.loc[ymd_mask] = pd.to_datetime(str_vals.loc[ymd_mask], format="%Y%m%d", errors=errors)
+    other_mask = non_empty & ~ymd_mask
+    if other_mask.any():
+        parsed.loc[other_mask] = pd.to_datetime(str_vals.loc[other_mask], format="mixed", errors=errors)
+    if errors == "raise" and parsed.isna().any():
+        raise ValueError("trade_date contains missing/NaN values and cannot be ordered chronologically.")
+    return parsed
+
+
 def _parse_trade_dates(series: pd.Series) -> pd.Series:
     """Parse string/mixed/YYYYMMDD-integer dates safely without epoch-ns bugs."""
-    if pd.api.types.is_integer_dtype(series):
-        as_str = series.astype(str).str.strip()
-        if as_str.str.fullmatch(r"\d{8}").all():
-            parsed = pd.to_datetime(as_str, format="%Y%m%d", errors="raise")
-            return parsed.dt.strftime("%Y-%m-%d")
-
-    raw_str = series.where(series.notna(), pd.NA)
-    if raw_str.isna().any():
-        raise ValueError("trade_date contains missing/NaN values and cannot be ordered chronologically.")
-
-    str_vals = raw_str.astype(str).str.strip()
-    if str_vals.str.fullmatch(r"\d{8}").all():
-        parsed = pd.to_datetime(str_vals, format="%Y%m%d", errors="raise")
-    else:
-        parsed = pd.to_datetime(str_vals, format="mixed", errors="raise")
+    parsed = _coerce_date_series(series, errors="raise")
     if parsed.isna().any():
         raise ValueError("trade_date contains missing/NaN values and cannot be ordered chronologically.")
     return parsed.dt.strftime("%Y-%m-%d")
