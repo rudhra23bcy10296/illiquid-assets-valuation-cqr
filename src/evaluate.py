@@ -1,9 +1,11 @@
-"""Quantitative evaluation, conditional Mondrian diagnostics, plots, and HTML report."""
+"""Quantitative evaluation, structured exports, and self-contained HTML report."""
 
 from __future__ import annotations
 
 import base64
 import html
+import io
+import json
 from pathlib import Path
 from typing import Any
 
@@ -142,50 +144,51 @@ def evaluate_predictions(
     }
 
 
-def save_diagnostic_plots(
+def _fig_to_base64(fig: plt.Figure) -> str:
+    """Render a Matplotlib figure in memory to base64 PNG without touching disk."""
+    buf = io.BytesIO()
+    fig.tight_layout()
+    fig.savefig(buf, format="png", dpi=150)
+    plt.close(fig)
+    buf.seek(0)
+    return base64.b64encode(buf.read()).decode("ascii")
+
+
+def _render_embedded_charts(
     test_df: pd.DataFrame,
     preds_df: pd.DataFrame,
     metrics: dict[str, Any],
-    output_dir: str | Path,
-) -> list[Path]:
-    """Save clean calibration & liquidity-uncertainty plots to ``output_dir``."""
-    out_path = Path(output_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
-    saved: list[Path] = []
+) -> list[tuple[str, str]]:
+    """Build in-memory base64 PNG charts for embedding into report.html."""
+    levels = sorted(metrics.get("coverage", {}).keys())
+    if not levels or test_df.empty:
+        return []
 
-    levels = sorted(metrics["coverage"].keys())
-    if not levels:
-        return saved
-
+    charts: list[tuple[str, str]] = []
     targets = [metrics["coverage"][k]["target"] * 100.0 for k in levels]
     empirical = [metrics["coverage"][k]["empirical_coverage"] * 100.0 for k in levels]
 
     min_axis = max(0.0, min(min(targets), min(empirical)) - 5.0)
     max_axis = min(100.0, max(max(targets), max(empirical)) + 3.0)
 
-    fig, ax = plt.subplots(figsize=(6.5, 4.5))
+    fig, ax = plt.subplots(figsize=(6.5, 4.3))
     ax.plot([min_axis, max_axis], [min_axis, max_axis], linestyle="--", color="gray", label="Ideal Calibration")
     ax.plot(targets, empirical, marker="o", linewidth=2.2, color="#1f6feb", label="Mondrian CQR")
     for t, e in zip(targets, empirical):
         ax.annotate(f"{e:.1f}%", (t, e), textcoords="offset points", xytext=(0, 8), ha="center")
-    ax.set_title("Conformal Calibration Curve (Out-of-Sample Test Set)")
+    ax.set_title("Conformal Calibration Curve (Out-of-Sample Assets)")
     ax.set_xlabel("Target Confidence (%)")
     ax.set_ylabel("Empirical Coverage (%)")
     ax.set_xlim(min_axis, max_axis)
     ax.set_ylim(min_axis, 100.5)
     ax.grid(alpha=0.25)
     ax.legend()
-    p1 = out_path / "calibration_curve.png"
-    fig.tight_layout()
-    fig.savefig(p1, dpi=150)
-    plt.close(fig)
-    saved.append(p1)
+    charts.append(("Conformal Calibration Curve", _fig_to_base64(fig)))
 
-    fig, ax = plt.subplots(figsize=(7.0, 4.5))
+    fig, ax = plt.subplots(figsize=(7.0, 4.3))
     primary_pct = 90 if 90 in metrics["coverage"] else levels[len(levels) // 2]
     staleness = test_df["days_since_last_trade"].to_numpy(dtype=np.float64)
-    width_col = f"price_width_{primary_pct}"
-    width_vals = preds_df[width_col].to_numpy(dtype=np.float64)
+    width_vals = preds_df[f"price_width_{primary_pct}"].to_numpy(dtype=np.float64)
     ax.scatter(staleness, width_vals, alpha=0.35, s=16, color="#0d9488", edgecolor="none")
 
     max_stale = max(float(np.max(staleness)), 10.0)
@@ -201,36 +204,87 @@ def save_diagnostic_plots(
         ax.plot(bx, by, color="#b91c1c", linewidth=2.2, marker="s", label=f"Binned Mean {primary_pct}% Width")
         ax.legend()
 
-    ax.set_title(f"{primary_pct}% Price Interval Width vs. Days Since Last Trade")
-    ax.set_xlabel("Days Since Last Trade (Staleness / Illiquidity)")
+    ax.set_title(f"{primary_pct}% Price Interval Width vs. Asset Staleness")
+    ax.set_xlabel("Days Since Last Trade (Asset Illiquidity)")
     ax.set_ylabel(f"{primary_pct}% Confidence Interval Width (Price Points)")
     ax.grid(alpha=0.25)
-    p2 = out_path / "liquidity_uncertainty.png"
-    fig.tight_layout()
-    fig.savefig(p2, dpi=150)
-    plt.close(fig)
-    saved.append(p2)
+    charts.append(("Liquidity Uncertainty Profile", _fig_to_base64(fig)))
 
-    return saved
+    return charts
 
 
-def save_html_report(
+def _json_safe(obj: Any) -> Any:
+    """Convert NumPy scalars/NaNs into standard JSON-serializable values."""
+    if isinstance(obj, dict):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    if isinstance(obj, (np.floating, float)):
+        val = float(obj)
+        return None if not np.isfinite(val) else round(val, 6)
+    if isinstance(obj, (np.integer, int)):
+        return int(obj)
+    return obj
+
+
+def save_structured_outputs(
+    target_df: pd.DataFrame,
     preds_df: pd.DataFrame,
     metrics: dict[str, Any],
     baseline: dict[str, float] | None,
-    plot_paths: list[Path],
+    bench_info: dict[str, Any],
     output_dir: str | Path,
-) -> Path:
-    """Write a self-contained static HTML summary report (headless/Docker safe)."""
+    prefix: str = "",
+) -> dict[str, Path]:
+    """Write valuations, backtest trades, calibration, metrics, bench, and report.html (no loose PNGs)."""
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
-    report_path = out_path / "report.html"
 
-    img_blocks = []
-    for p in plot_paths:
-        if p.exists():
-            b64 = base64.b64encode(p.read_bytes()).decode("ascii")
-            img_blocks.append(f'<img src="data:image/png;base64,{b64}" alt="{html.escape(p.name)}" />')
+    # Export clean asset-named valuations.csv while keeping internal DataFrame clean.
+    export_df = preds_df.rename(columns={"bond_id": "asset_id"})
+    valuations_path = out_path / f"{prefix}valuations.csv"
+    export_df.to_csv(valuations_path, index=False)
+
+    # Export backtest_trades.csv (predictions joined with observed price/spread when available).
+    backtest_df = export_df.copy()
+    if "true_price" in target_df.columns:
+        backtest_df["observed_price"] = target_df["true_price"].to_numpy(dtype=np.float64)
+    if "credit_spread_bps" in target_df.columns:
+        backtest_df["observed_spread_bps"] = target_df["credit_spread_bps"].to_numpy()
+    backtest_path = out_path / f"{prefix}backtest_trades.csv"
+    backtest_df.to_csv(backtest_path, index=False)
+
+    # Export calibration.csv across confidence levels.
+    cal_rows = []
+    for pct, row in sorted(metrics.get("coverage", {}).items()):
+        cal_rows.append(
+            {
+                "level_pct": pct,
+                "target_coverage": row["target"],
+                "empirical_coverage": row["empirical_coverage"],
+                "calibration_gap": row["calibration_gap"],
+                "avg_price_width": row["avg_price_width"],
+                "liquid_avg_width": row["liquid_avg_width"],
+                "illiquid_avg_width": row["illiquid_avg_width"],
+            }
+        )
+    calibration_path = out_path / f"{prefix}calibration.csv"
+    pd.DataFrame(cal_rows).to_csv(calibration_path, index=False)
+
+    # Export metrics.json & bench.json.
+    metrics_payload = _json_safe({**metrics, **(baseline or {})})
+    metrics_path = out_path / f"{prefix}metrics.json"
+    metrics_path.write_text(json.dumps(metrics_payload, indent=2), encoding="utf-8")
+
+    bench_path = out_path / f"{prefix}bench.json"
+    bench_path.write_text(json.dumps(_json_safe(bench_info), indent=2), encoding="utf-8")
+
+    # Export self-contained report.html with embedded in-memory charts.
+    charts = _render_embedded_charts(target_df, preds_df, metrics)
+    img_blocks = [
+        f'<img src="data:image/png;base64,{b64}" alt="{html.escape(title)}" />'
+        for title, b64 in charts
+    ]
 
     cov_rows = []
     for pct, row in sorted(metrics.get("coverage", {}).items()):
@@ -249,11 +303,32 @@ def save_html_report(
             w_str = f"{r['avg_width']:.3f}" if np.isfinite(r["avg_width"]) else "N/A"
             bucket_rows.append(f"<tr><td>{b_name}</td><td>{int(r['count'])}</td><td>{cov_str}</td><td>{w_str}</td></tr>")
 
-    sample_cols = [c for c in ("bond_id", "rating", "days_since_last_trade", "liquidity_bucket", "pred_spread_bps", "price_low_90", "pred_price", "price_high_90") if c in preds_df.columns]
-    sample_html = preds_df[sample_cols].head(15).to_html(index=False, float_format=lambda x: f"{x:.3f}")
+    sample_cols = [
+        c
+        for c in (
+            "asset_id",
+            "rating",
+            "days_since_last_trade",
+            "liquidity_bucket",
+            "pred_spread_bps",
+            "price_low_90",
+            "pred_price",
+            "price_high_90",
+        )
+        if c in export_df.columns
+    ]
+    sample_html = export_df[sample_cols].head(15).to_html(index=False, float_format=lambda x: f"{x:.3f}")
 
-    base_mae_str = f"{baseline['baseline_price_mae']:.4f}" if baseline and np.isfinite(baseline.get("baseline_price_mae", float("nan"))) else "N/A"
-    mae_str = f"{metrics['price_mae']:.4f}" if metrics and np.isfinite(metrics.get("price_mae", float("nan"))) else "N/A"
+    base_mae_str = (
+        f"{baseline['baseline_price_mae']:.4f}"
+        if baseline and np.isfinite(baseline.get("baseline_price_mae", float("nan")))
+        else "N/A"
+    )
+    mae_str = (
+        f"{metrics['price_mae']:.4f}"
+        if metrics and np.isfinite(metrics.get("price_mae", float("nan")))
+        else "N/A"
+    )
 
     doc = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>Illiquid Asset Valuation Report</title>
@@ -267,7 +342,7 @@ img{{width:100%;border:1px solid #e5e7eb;border-radius:8px;background:#fff}}
 </style></head><body>
 <h1>Illiquid Asset Valuation &amp; Uncertainty Calibration Report</h1>
 <div class="cards">
-  <div class="card"><div>Scored Bonds</div><div class="val">{len(preds_df)}</div></div>
+  <div class="card"><div>Scored Assets</div><div class="val">{len(export_df)}</div></div>
   <div class="card"><div>Model Price MAE</div><div class="val">{mae_str}</div></div>
   <div class="card"><div>Peer-Avg Baseline MAE</div><div class="val">{base_mae_str}</div></div>
 </div>
@@ -276,8 +351,17 @@ img{{width:100%;border:1px solid #e5e7eb;border-radius:8px;background:#fff}}
 <h2>90% Conditional Coverage by Liquidity Bucket (Mondrian CQR)</h2>
 <table><tr><th>Liquidity Bucket</th><th>Count</th><th>90% Coverage</th><th>Avg Width</th></tr>{''.join(bucket_rows)}</table>
 <div class="imgs">{''.join(img_blocks)}</div>
-<h2>Sample Bond Predictions (Top 15)</h2>
+<h2>Sample Asset Predictions (Top 15)</h2>
 {sample_html}
 </body></html>"""
+    report_path = out_path / f"{prefix}report.html"
     report_path.write_text(doc, encoding="utf-8")
-    return report_path
+
+    return {
+        "valuations": valuations_path,
+        "backtest_trades": backtest_path,
+        "calibration": calibration_path,
+        "metrics": metrics_path,
+        "bench": bench_path,
+        "report": report_path,
+    }

@@ -10,7 +10,7 @@ import pytest
 
 from src.bond_math import accrued_interest, price_bond, price_bonds_vectorized
 from src.data import generate_synthetic_bond_market, validate_and_prepare_bond_df
-from src.evaluate import evaluate_predictions, save_diagnostic_plots
+from src.evaluate import evaluate_predictions, save_structured_outputs
 from src.features import TimeSafeFeatureBuilder
 from src.main import resolve_input_csvs, run_pipeline, split_chronological
 from src.model import IlliquidBondValuationModel, _weighted_conformal_quantile
@@ -158,7 +158,7 @@ def test_end_to_end_external_unlabeled_csv_pipeline(tmp_path: Path) -> None:
     unseen.to_csv(csv_path, index=False)
 
     run_pipeline(csv_path=str(csv_path), n_days=60, bonds_per_day=15, seed=42, output_dir=out_dir)
-    preds_out = pd.read_csv(out_dir / "predictions.csv")
+    preds_out = pd.read_csv(out_dir / "valuations.csv")
     assert len(preds_out) == 2
     assert np.all(preds_out["price_low_95"] > 0.0)
     assert np.all(preds_out["price_low_90"] <= preds_out["pred_price"])
@@ -188,7 +188,7 @@ def test_single_date_labeled_csv_and_missing_metadata_edge_case(tmp_path: Path) 
     small_labeled.to_csv(csv_path, index=False)
 
     result = run_pipeline(csv_path=str(csv_path), n_days=60, bonds_per_day=15, seed=42, output_dir=out_dir)
-    preds_out = pd.read_csv(out_dir / "predictions.csv")
+    preds_out = pd.read_csv(out_dir / "valuations.csv")
     assert len(preds_out) == 2
     assert np.all(preds_out["price_low_95"] > 0.0)
     assert "price_mae" in result["metrics"]
@@ -196,7 +196,7 @@ def test_single_date_labeled_csv_and_missing_metadata_edge_case(tmp_path: Path) 
 
 def test_stress_empty_csv_percent_units_aliases_and_mixed_frequencies(tmp_path: Path) -> None:
     """Stress test: 0-row CSV, percent rates, string '%'/'N/A', aliases, maturity_date, freq=0/12."""
-    # 1. Empty 0-row CSV must return empty predictions without ValueError.
+    # 1. Empty 0-row CSV must return empty valuations without ValueError.
     empty_csv = tmp_path / "empty.csv"
     pd.DataFrame(
         columns=[
@@ -212,7 +212,7 @@ def test_stress_empty_csv_percent_units_aliases_and_mixed_frequencies(tmp_path: 
     ).to_csv(empty_csv, index=False)
     out_empty = tmp_path / "out_empty"
     run_pipeline(csv_path=str(empty_csv), n_days=40, bonds_per_day=15, seed=42, output_dir=out_empty)
-    assert len(pd.read_csv(out_empty / "predictions.csv")) == 0
+    assert len(pd.read_csv(out_empty / "valuations.csv")) == 0
 
     # 2. Messy CSV with aliases, percent-scale rates, 'N/A', '%', DD-MM-YYYY dates, freq=0/12, price-only eval.
     messy_csv = tmp_path / "messy.csv"
@@ -233,7 +233,7 @@ def test_stress_empty_csv_percent_units_aliases_and_mixed_frequencies(tmp_path: 
 
     out_messy = tmp_path / "out_messy"
     res = run_pipeline(csv_path=str(messy_csv), n_days=40, bonds_per_day=15, seed=42, output_dir=out_messy)
-    preds_messy = pd.read_csv(out_messy / "predictions.csv")
+    preds_messy = pd.read_csv(out_messy / "valuations.csv")
     assert len(preds_messy) == 3
     assert np.all(preds_messy["price_low_95"] > 0.0)
     assert np.all(preds_messy["price_low_90"] <= preds_messy["pred_price"])
@@ -268,6 +268,7 @@ def test_input_folder_resolution_flags(tmp_path: Path) -> None:
 
     assert resolve_input_csvs(None, in_dir, use_input=True, synthetic=False) == [str(sample)]
     assert resolve_input_csvs(None, in_dir, use_input=True, synthetic=True) == []
+    assert resolve_input_csvs(None, in_dir, use_input=False, synthetic=False, auto_input=True) == [str(sample)]
     assert resolve_input_csvs("explicit.csv", in_dir, use_input=True, synthetic=False) == ["explicit.csv"]
 
 
@@ -326,14 +327,22 @@ def test_auditor_edge_cases_dates_na_duplicates_and_full_csv_scoring(tmp_path: P
     df.iloc[:100].to_csv(ext_csv, index=False)
     out_ext = tmp_path / "out_ext"
     run_pipeline(csv_path=str(ext_csv), n_days=40, bonds_per_day=15, seed=42, output_dir=out_ext)
-    assert len(pd.read_csv(out_ext / "predictions.csv")) == 100
+    assert len(pd.read_csv(out_ext / "valuations.csv")) == 100
 
-    # 6. Custom confidence levels plot cleanly + extreme freq=0 bond never underflows to 0.0.
+    # 6. Custom confidence levels export cleanly + extreme freq=0 bond never underflows to 0.0.
     model_custom = IlliquidBondValuationModel(confidence_levels=(0.75, 0.95), seed=5, max_iter=40).fit(tr, cal)
     preds_custom = model_custom.predict(cal)
     ev_custom = evaluate_predictions(cal, preds_custom, model_custom.confidence_levels)
-    saved = save_diagnostic_plots(cal, preds_custom, ev_custom, tmp_path / "plots_custom")
-    assert len(saved) == 2
+    saved = save_structured_outputs(
+        cal,
+        preds_custom,
+        ev_custom,
+        None,
+        {"n_scored": len(cal)},
+        tmp_path / "custom_out",
+    )
+    assert saved["report"].exists() and saved["metrics"].exists()
+    assert not list((tmp_path / "custom_out").glob("*.png"))
     assert price_bond(100.0, 0.0, 5000.0, 0.50, 5000.0, freq=0) > 0.0
 
 
@@ -368,8 +377,9 @@ def test_second_auditor_round_pct_suffix_yyyymmdd_scalar_and_distressed(tmp_path
     assert vec_scalar.shape == (1,) and np.isclose(vec_scalar[0], 100.0)
     assert price_bond(100.0, 0.0, 100.0, 10.0, 5000.0, freq=12) > 0.0
 
-    # 4. Empty coverage dict in save_diagnostic_plots returns cleanly without IndexError.
-    assert save_diagnostic_plots(cleaned, cleaned, {"coverage": {}}, tmp_path / "empty_plots") == []
+    # 4. Empty coverage dict exports cleanly without IndexError.
+    empty_saved = save_structured_outputs(cleaned, cleaned, {"coverage": {}}, None, {}, tmp_path / "empty_out")
+    assert empty_saved["report"].exists()
 
     # 5. --train-csv trains on external historical CSV and scores target CSV.
     hist_df = generate_synthetic_bond_market(n_days=20, bonds_per_day=10, n_issuers=12, seed=8)
@@ -379,7 +389,7 @@ def test_second_auditor_round_pct_suffix_yyyymmdd_scalar_and_distressed(tmp_path
     hist_df.iloc[150:170].drop(columns=["credit_spread_bps", "true_price"]).to_csv(eval_csv, index=False)
     out_train = tmp_path / "out_train_csv"
     run_pipeline(csv_path=str(eval_csv), train_csv_path=str(train_csv), seed=8, output_dir=out_train)
-    assert len(pd.read_csv(out_train / "predictions.csv")) == 20
+    assert len(pd.read_csv(out_train / "valuations.csv")) == 20
 
 
 def test_gpt_auditor_conformal_inf_clean_dirty_single_date_and_freq(tmp_path: Path) -> None:
@@ -432,7 +442,7 @@ def test_gpt_auditor_conformal_inf_clean_dirty_single_date_and_freq(tmp_path: Pa
     ok_train_csv = tmp_path / "ok_single_train.csv"
     single_ok.to_csv(ok_train_csv, index=False)
     run_pipeline(csv_path=str(eval_csv), train_csv_path=str(ok_train_csv), seed=42, output_dir=tmp_path / "o2")
-    assert len(pd.read_csv(tmp_path / "o2" / "predictions.csv")) == 3
+    assert len(pd.read_csv(tmp_path / "o2" / "valuations.csv")) == 3
 
     # 4. Invalid / non-integer frequency inputs: numeric invalid -> safe fallback 2; text -> ValueError.
     freq_df = validate_and_prepare_bond_df(
@@ -521,11 +531,14 @@ def test_overlap_rejection_semantic_aliases_and_vectorized_freq_parity(tmp_path:
 
 
 def test_mondrian_bucket_calibration_and_html_report(tmp_path: Path) -> None:
-    """Verify Mondrian per-bucket margins, pooled fallback, and report.html generation."""
+    """Verify Mondrian per-bucket margins, structured outputs, and zero loose PNGs."""
     out_dir = tmp_path / "full_out"
     res = run_pipeline(n_days=90, bonds_per_day=25, seed=42, output_dir=out_dir)
-    assert (out_dir / "report.html").exists()
+    for fname in ("valuations.csv", "backtest_trades.csv", "calibration.csv", "metrics.json", "bench.json", "report.html"):
+        assert (out_dir / fname).exists(), f"Missing output file: {fname}"
+    assert not list(out_dir.glob("*.png")), "Expected zero loose PNG files in outputs/"
     html_text = (out_dir / "report.html").read_text(encoding="utf-8")
     assert "Mondrian CQR" in html_text
     assert "Peer-Avg Baseline" in html_text
+    assert "data:image/png;base64," in html_text
     assert res["metrics"]["bucket_coverage"][90]["illiquid"]["count"] > 0

@@ -71,10 +71,10 @@ REQUIRED_INFERENCE_COLUMNS: Final[tuple[str, ...]] = (
 )
 
 COLUMN_ALIASES: Final[dict[str, tuple[str, ...]]] = {
-    "bond_id": ("bondid", "isin", "cusip", "ric", "ticker", "bondname", "symbol", "id"),
+    "bond_id": ("assetid", "bondid", "isin", "cusip", "ric", "ticker", "assetname", "bondname", "symbol", "id"),
     "trade_date": ("tradedate", "date", "asofdate", "pricingdate", "valuationdate", "dateweek"),
-    "rating": ("rating", "creditrating", "bondrating", "rrating"),
-    "sector": ("sector", "industry", "issuersector", "sectorname"),
+    "rating": ("rating", "creditrating", "assetrating", "bondrating", "rrating"),
+    "sector": ("sector", "assetclass", "industry", "issuersector", "sectorname"),
     "coupon_rate": ("couponrate", "coupon", "couponpct", "couponratepct"),
     "years_to_maturity": (
         "yearstomaturity",

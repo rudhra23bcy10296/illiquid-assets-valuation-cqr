@@ -1,4 +1,4 @@
-"""Single-command end-to-end entry point for illiquid bond valuation & calibration."""
+"""Single-command end-to-end entry point for illiquid asset valuation & calibration."""
 
 from __future__ import annotations
 
@@ -15,8 +15,7 @@ from src.data import generate_synthetic_bond_market, load_bond_csv
 from src.evaluate import (
     compute_peer_baseline_metrics,
     evaluate_predictions,
-    save_diagnostic_plots,
-    save_html_report,
+    save_structured_outputs,
 )
 from src.model import IlliquidBondValuationModel
 
@@ -66,6 +65,7 @@ def resolve_input_csvs(
     input_dir: str | Path,
     use_input: bool,
     synthetic: bool,
+    auto_input: bool = False,
 ) -> list[str]:
     """Decide which CSV paths (if any) to score, without blocking non-interactive runs."""
     if csv_path is not None:
@@ -81,7 +81,7 @@ def resolve_input_csvs(
     if not found:
         return []
 
-    if use_input:
+    if use_input or auto_input:
         return [str(p) for p in found]
 
     # Only prompt when an interactive human terminal is attached; never hang headless runs.
@@ -101,9 +101,9 @@ def run_pipeline(
     bonds_per_day: int = 30,
     seed: int = 42,
     output_dir: str | Path = "outputs",
-    preds_filename: str = "predictions.csv",
+    output_prefix: str = "",
 ) -> dict[str, object]:
-    """Train, calibrate, evaluate, and export predictions & charts."""
+    """Train, calibrate, evaluate, and export structured asset valuation outputs."""
     t_start = time.perf_counter()
 
     if csv_path is not None:
@@ -115,13 +115,11 @@ def run_pipeline(
             bonds_per_day=bonds_per_day,
             seed=seed,
         )
-        source_label = f"synthetic bond market (n_days={n_days}, bonds/day={bonds_per_day}, seed={seed})"
+        source_label = f"synthetic asset market (n_days={n_days}, assets/day={bonds_per_day}, seed={seed})"
 
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
-    # External CSVs always score 100% of their rows; if --train-csv is provided, enforce strict
-    # disjoint observation verification before fitting and calibrating.
     if csv_path is None:
         train_df, cal_df, target_df = split_chronological(raw_df)
         calibration_mode = "Chronological synthetic holdout (60% train / 20% cal / 20% test)"
@@ -157,7 +155,7 @@ def run_pipeline(
         else:
             ref_df = generate_synthetic_bond_market(n_days=n_days, bonds_per_day=bonds_per_day, seed=seed)
             train_df, cal_df, _ = split_chronological(ref_df)
-            calibration_mode = "Synthetic corporate-bond reference (pass --train-csv for domain-specific calibration)"
+            calibration_mode = "Synthetic fixed-income reference (pass --train-csv for domain calibration)"
 
     has_ground_truth = (
         not target_df.empty
@@ -173,19 +171,17 @@ def run_pipeline(
     t_inf_start = time.perf_counter()
     preds_df = model.predict(target_df)
     inf_seconds = max(time.perf_counter() - t_inf_start, 1e-9)
-    bonds_per_sec = len(target_df) / inf_seconds
-
-    preds_csv = out_path / preds_filename
-    preds_df.to_csv(preds_csv, index=False)
+    assets_per_sec = len(target_df) / inf_seconds
 
     print("=" * 72)
-    print("YUBI ILLIQUID BOND VALUATION & UNCERTAINTY CALIBRATION ENGINE")
+    print("YUBI ILLIQUID ASSET VALUATION & UNCERTAINTY CALIBRATION ENGINE")
     print("=" * 72)
     print(f"Data Source      : {source_label}")
     print(f"Calibration Mode : {calibration_mode}")
-    print(f"Rows (Train/Cal) : {len(train_df)} / {len(cal_df)} | Scored Rows: {len(target_df)}")
+    print(f"Rows (Train/Cal) : {len(train_df)} / {len(cal_df)} | Scored Assets: {len(target_df)}")
     print(f"Train+Cal Time   : {fit_seconds:.3f} s")
-    print(f"Inference Speed  : {bonds_per_sec:,.0f} bonds/sec ({inf_seconds * 1000:.2f} ms total)")
+    print(f"Inference Speed  : {assets_per_sec:,.0f} assets/sec ({inf_seconds * 1000:.2f} ms total)")
+
     if csv_path is not None and train_csv_path is None and not target_df.empty:
         yield_gap = abs(float(target_df["govt_yield"].median()) - float(train_df["govt_yield"].median()))
         unknown_frac = float((target_df["rating"] == "UNKNOWN").mean())
@@ -201,14 +197,12 @@ def run_pipeline(
 
     metrics: dict[str, object] = {}
     baseline: dict[str, float] | None = None
-    plots: list[Path] = []
     if has_ground_truth:
         metrics = evaluate_predictions(target_df, preds_df, model.confidence_levels)
         test_features = model.feature_builder.transform(target_df)
         baseline = compute_peer_baseline_metrics(
             target_df, test_features["peer_rating_mean_bps"].to_numpy(dtype=np.float64)
         )
-        plots = save_diagnostic_plots(target_df, preds_df, metrics, out_path)
         print("-" * 72)
         spread_str = (
             f"Spread MAE = {metrics['spread_mae_bps']:.2f} bps"
@@ -238,44 +232,63 @@ def run_pipeline(
                     parts.append(f"{label}: {b90[key]['coverage']*100:.1f}% (n={int(b90[key]['count'])})")
             if parts:
                 print("90% By Liquidity : " + " | ".join(parts))
-        print("-" * 72)
-        report_html = save_html_report(preds_df, metrics, baseline, plots, out_path)
-        print(f"Saved Outputs    : {preds_csv}, {report_html}, " + ", ".join(str(p) for p in plots))
-    else:
-        report_html = save_html_report(preds_df, {"coverage": {}, "bucket_coverage": {}}, None, [], out_path)
-        print(f"Saved Outputs    : {preds_csv}, {report_html} (0 rows or no ground-truth price column)")
+
+    total_runtime = time.perf_counter() - t_start
+    bench_info = {
+        "n_train": len(train_df),
+        "n_cal": len(cal_df),
+        "n_scored": len(target_df),
+        "fit_seconds": fit_seconds,
+        "inference_ms": inf_seconds * 1000.0,
+        "assets_per_sec": assets_per_sec,
+        "total_runtime_seconds": total_runtime,
+        "seed": seed,
+    }
+    saved = save_structured_outputs(
+        target_df=target_df,
+        preds_df=preds_df,
+        metrics=metrics if metrics else {"coverage": {}, "bucket_coverage": {}},
+        baseline=baseline,
+        bench_info=bench_info,
+        output_dir=out_path,
+        prefix=output_prefix,
+    )
+    print("-" * 72)
+    print("Saved Outputs    : " + ", ".join(str(p) for p in saved.values()))
 
     if not preds_df.empty:
         print("-" * 72)
+        display_df = preds_df.rename(columns={"bond_id": "asset_id"})
         sample_cols = [
-            "bond_id",
+            "asset_id",
             "rating",
             "days_since_last_trade",
             "price_low_90",
             "pred_price",
             "price_high_90",
         ]
-        print("Sample Predictions (first 5 scored bonds):")
-        print(preds_df[sample_cols].head(5).to_string(index=False))
+        print("Sample Predictions (first 5 scored assets):")
+        print(display_df[sample_cols].head(5).to_string(index=False))
 
     print(f"Total Runtime    : {time.perf_counter() - t_start:.2f} s")
     print("=" * 72)
-    return {"metrics": metrics, "fit_seconds": fit_seconds, "bonds_per_sec": bonds_per_sec}
+    return {"metrics": metrics, "fit_seconds": fit_seconds, "assets_per_sec": assets_per_sec}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Run illiquid fixed-income valuation and conformal uncertainty calibration."
+        description="Run illiquid asset valuation and conformal uncertainty calibration."
     )
-    parser.add_argument("--csv", type=str, default=None, help="Optional path or HTTPS URL to unseen bond CSV.")
+    parser.add_argument("--csv", type=str, default=None, help="Optional path or HTTPS URL to unseen asset CSV.")
     parser.add_argument("--train-csv", type=str, default=None, help="Optional labeled historical CSV for training/calibration.")
     parser.add_argument("--input-dir", type=str, default="input", help="Folder scanned for optional CSVs (default: input).")
     parser.add_argument("--use-input", action="store_true", help="Automatically score all CSVs in input/ without prompting.")
+    parser.add_argument("--auto-input", action="store_true", help="Score input/*.csv if present, otherwise run synthetic evaluation.")
     parser.add_argument("--synthetic", action="store_true", help="Ignore input/ and run the built-in synthetic benchmark.")
     parser.add_argument("--n-days", type=int, default=180, help="Synthetic trading days (default: 180).")
-    parser.add_argument("--bonds-per-day", type=int, default=30, help="Bonds per day (default: 30).")
+    parser.add_argument("--bonds-per-day", type=int, default=30, help="Assets per day (default: 30).")
     parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42).")
-    parser.add_argument("--output-dir", type=str, default="outputs", help="Directory for CSV & PNG outputs.")
+    parser.add_argument("--output-dir", type=str, default="outputs", help="Directory for structured outputs.")
     args = parser.parse_args()
 
     selected_csvs = resolve_input_csvs(
@@ -283,6 +296,7 @@ def main() -> None:
         input_dir=args.input_dir,
         use_input=args.use_input,
         synthetic=args.synthetic,
+        auto_input=args.auto_input,
     )
 
     if not selected_csvs:
@@ -295,8 +309,8 @@ def main() -> None:
         )
         return
 
-    for idx, csv_item in enumerate(selected_csvs):
-        out_name = "predictions.csv" if len(selected_csvs) == 1 else f"{Path(csv_item).stem}_predictions.csv"
+    for csv_item in selected_csvs:
+        prefix = "" if len(selected_csvs) == 1 else f"{Path(csv_item).stem}_"
         run_pipeline(
             csv_path=csv_item,
             train_csv_path=args.train_csv,
@@ -304,7 +318,7 @@ def main() -> None:
             bonds_per_day=args.bonds_per_day,
             seed=args.seed,
             output_dir=args.output_dir,
-            preds_filename=out_name,
+            output_prefix=prefix,
         )
 
 

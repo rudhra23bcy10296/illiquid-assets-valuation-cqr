@@ -14,4 +14,4 @@ COPY src/ ./src/
 COPY tests/ ./tests/
 COPY input/ ./input/
 
-CMD ["python", "-m", "src.main"]
+CMD ["sh", "-c", "python -m src.main --auto-input && pytest -v"]

@@ -5,18 +5,18 @@
 **Target Commit Hash:** [Pending Sunday freeze – 2:00 PM IST campus cutoff]
 
 ## 1. Problem Definition
-Illiquid corporate bonds often go 20–120 days without trading, leaving observed marks noisy and stale. Point estimates mask liquidation risk, while global intervals undercover stale bonds during credit stress or invert below zero. Yubi needs an inference engine outputting fair prices plus calibrated, liquidity-aware confidence intervals (`80%`, `90%`, `95%`) without look-ahead bias.
+Illiquid fixed-income assets often go 20–120 days without trading, leaving observed marks noisy and stale. Point estimates mask liquidation risk, while global intervals undercover stale assets during credit stress or invert below zero. Yubi needs an inference engine outputting fair prices plus calibrated, liquidity-aware confidence intervals (`80%`, `90%`, `95%`) without look-ahead bias.
 
 ## 2. Solution Approach with Usecase
-The offline CLI (`python -m src.main`) runs end-to-end:
-1. **Ingest:** Generate a multi-regime market (~34% `>20d` stale bonds) or score external CSVs (`--csv`, `--train-csv`).
+`make run` executes end-to-end inside Docker:
+1. **Ingest:** Automatically scores any CSV placed in `input/` (`--auto-input`), or simulates a multi-regime market (~34% `>20d` stale assets) when `input/` is empty.
 2. **Causal Features:** Compute strictly prior-date (`date < t`) peer spreads and a liquidity scale factor.
-3. **Predict & Calibrate:** Estimate spread (bps) quantiles, calibrate Mondrian CQR margins per liquidity bucket (`<=5d`, `5–20d`, `>20d`), and convert spreads via discounted cash flows into positive price bounds.
+3. **Predict & Calibrate:** Estimate spread (bps) quantiles, calibrate Mondrian CQR margins per liquidity bucket (`<=5d`, `5–20d`, `>20d`), convert spreads via DCF math into positive price bounds, and run all 25 automated checks.
 
 **Trade-Off:** Modeling *credit spread* instead of raw price adapts automatically when benchmark yields shift.
 
 ## 3. User Interface Design
-CLI prints model vs. Peer-Average baseline MAE, overall and per-bucket coverage, and throughput, exporting `outputs/predictions.csv`, self-contained `outputs/report.html`, `calibration_curve.png`, and `liquidity_uncertainty.png`.
+CLI prints model vs. Peer-Average baseline MAE, overall and per-bucket coverage, and throughput (`assets/sec`), writing `valuations.csv`, `backtest_trades.csv`, `calibration.csv`, `metrics.json`, `bench.json`, and self-contained `report.html` (embedded charts, zero loose PNGs) to `outputs/`.
 
 ## 4. System Architecture & Technical Approach
 * **Deterministic Pricing (`src/bond_math.py`):** Vectorized DCF pricer maps `(govt_yield + credit_spread_bps, coupon, maturity)` into dirty/invoice PV (`> 0`, monotonic in spread), converting `clean_price` via `accrued_interest_vectorized()`.
@@ -35,9 +35,9 @@ Stress tests cover `0`-row/single-date CSVs, `clean_price`, `CCC`/`D`/missing ra
 
 ## 6. Empirical Benchmarks & Performance Metrics
 **Hardware/Env:** AMD Ryzen 5 5500U (12 threads), 13.8 GB RAM; Windows 10 & Linux Docker (`python:3.11.9-slim`). Note: `true_price` represents noisy observed prints rather than noiseless latent value.
-* **1× (`seed=42`, 5,400 rows):** Price MAE `1.2173` vs. Peer-Avg Baseline `1.4047`; Coverage `82.69% / 91.11% / 94.17%`; 90% Buckets `<=5d: 88.0%`, `5-20d: 93.6%`, `>20d: 93.1%` (Illiquid width `8.14` vs. Liquid `3.70`); `8.56 s` fit, `7,583 bonds/sec`.
+* **1× (`seed=42`, 5,400 rows):** Price MAE `1.2173` vs. Peer-Avg Baseline `1.4047`; Coverage `82.69% / 91.11% / 94.17%`; 90% Buckets `<=5d: 88.0%`, `5-20d: 93.6%`, `>20d: 93.1%` (Illiquid width `8.14` vs. Liquid `3.70`); `8.56 s` fit, `7,583 assets/sec`.
 * **8-Seed Summary (`[0,1,7,13,21,42,77,99]`):** Price MAE `1.1880 ± 0.1561` (Baseline `1.4326`); Coverage `77.85±4.24% / 88.62±3.08% / 93.52±2.16%`; 90% Buckets `<=5d: 86.8%`, `5-20d: 88.1%`, `>20d: 91.2%`.
-* **10× (`54,000` rows):** `18.09 s` fit, `12,406 bonds/sec`, MAE `1.1054` (Baseline `1.4060`), Coverage `78.98% / 88.64% / 93.77%` (`<=5d: 88.9%`, `5-20d: 88.6%`, `>20d: 88.4%`).
+* **10× (`54,000` rows):** `18.09 s` fit, `12,406 assets/sec`, MAE `1.1054` (Baseline `1.4060`), Coverage `78.98% / 88.64% / 93.77%` (`<=5d: 88.9%`, `5-20d: 88.6%`, `>20d: 88.4%`).
 
 ## 7. Trade-Off Analysis & Scalability Limits
 * **Trade-Off:** `HistGradientBoostingRegressor` + Mondrian CQR trades heavy Kalman/NSS curve complexity for transparent, fast CPU training and zero-drift invariants.
