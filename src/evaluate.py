@@ -1,7 +1,9 @@
-"""Quantitative evaluation, calibration diagnostics, and summary visualizations."""
+"""Quantitative evaluation, conditional Mondrian diagnostics, plots, and HTML report."""
 
 from __future__ import annotations
 
+import base64
+import html
 from pathlib import Path
 from typing import Any
 
@@ -12,22 +14,68 @@ import pandas as pd
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
+from src.bond_math import price_bonds_vectorized
+from src.model import LIQUIDITY_BUCKETS, assign_liquidity_buckets
+
+
+def compute_peer_baseline_metrics(
+    test_df: pd.DataFrame,
+    peer_rating_spreads_bps: np.ndarray,
+) -> dict[str, float]:
+    """Compute a simple rating-peer-average baseline for fair comparison."""
+    if test_df.empty or "true_price" not in test_df.columns:
+        return {"baseline_price_mae": float("nan"), "baseline_spread_mae_bps": float("nan")}
+
+    faces = test_df["face_value"].to_numpy(dtype=np.float64)
+    coupons = test_df["coupon_rate"].to_numpy(dtype=np.float64)
+    maturities = test_df["years_to_maturity"].to_numpy(dtype=np.float64)
+    gov_y = test_df["govt_yield"].to_numpy(dtype=np.float64)
+    freqs = test_df["freq"].to_numpy(dtype=np.int64) if "freq" in test_df.columns else 2
+
+    base_prices = price_bonds_vectorized(
+        faces, coupons, maturities, gov_y, peer_rating_spreads_bps, freq=freqs
+    )
+    y_price = test_df["true_price"].to_numpy(dtype=np.float64)
+    base_price_mae = float(np.mean(np.abs(y_price - base_prices)))
+
+    if "credit_spread_bps" in test_df.columns:
+        y_spread = pd.to_numeric(test_df["credit_spread_bps"], errors="coerce").to_numpy(dtype=np.float64)
+        valid = np.isfinite(y_spread)
+        base_spread_mae = (
+            float(np.mean(np.abs(y_spread[valid] - peer_rating_spreads_bps[valid])))
+            if np.any(valid)
+            else float("nan")
+        )
+    else:
+        base_spread_mae = float("nan")
+
+    return {"baseline_price_mae": base_price_mae, "baseline_spread_mae_bps": base_spread_mae}
+
 
 def evaluate_predictions(
     test_df: pd.DataFrame,
     preds_df: pd.DataFrame,
     confidence_levels: tuple[float, ...] = (0.80, 0.90, 0.95),
 ) -> dict[str, Any]:
-    """Compute accuracy, empirical coverage, calibration gap, and liquidity split metrics."""
+    """Compute accuracy, empirical coverage, calibration gap, and Mondrian bucket breakdown."""
     if "true_price" not in test_df.columns:
         raise ValueError("test_df must contain 'true_price' for evaluation.")
     if test_df.empty:
-        return {"n_test": 0, "price_mae": float("nan"), "price_rmse": float("nan"), "spread_mae_bps": float("nan"), "spread_rmse_bps": float("nan"), "coverage": {}}
+        return {
+            "n_test": 0,
+            "price_mae": float("nan"),
+            "price_rmse": float("nan"),
+            "spread_mae_bps": float("nan"),
+            "spread_rmse_bps": float("nan"),
+            "coverage": {},
+            "bucket_coverage": {},
+        }
 
     y_price = test_df["true_price"].to_numpy(dtype=np.float64)
     p_price = preds_df["pred_price"].to_numpy(dtype=np.float64)
     p_spread = preds_df["pred_spread_bps"].to_numpy(dtype=np.float64)
     staleness = test_df["days_since_last_trade"].to_numpy(dtype=np.float64)
+    buckets = assign_liquidity_buckets(staleness)
 
     price_mae = float(np.mean(np.abs(y_price - p_price)))
     price_rmse = float(np.sqrt(np.mean((y_price - p_price) ** 2)))
@@ -45,10 +93,12 @@ def evaluate_predictions(
         spread_mae = float("nan")
         spread_rmse = float("nan")
 
-    liquid_mask = staleness <= 5.0
-    illiquid_mask = staleness >= 20.0
+    liquid_mask = buckets == "liquid"
+    illiquid_mask = buckets == "illiquid"
 
     coverage_report: dict[int, dict[str, float]] = {}
+    bucket_report: dict[int, dict[str, dict[str, float]]] = {}
+
     for c in sorted(confidence_levels):
         pct = int(round(c * 100))
         lo = preds_df[f"price_low_{pct}"].to_numpy(dtype=np.float64)
@@ -70,6 +120,17 @@ def evaluate_predictions(
             "illiquid_avg_width": illiq_width,
         }
 
+        b_dict: dict[str, dict[str, float]] = {}
+        for b_name in LIQUIDITY_BUCKETS:
+            b_mask = buckets == b_name
+            count = int(np.sum(b_mask))
+            b_dict[b_name] = {
+                "count": float(count),
+                "coverage": float(np.mean(covered[b_mask])) if count > 0 else float("nan"),
+                "avg_width": float(np.mean(widths[b_mask])) if count > 0 else float("nan"),
+            }
+        bucket_report[pct] = b_dict
+
     return {
         "n_test": len(test_df),
         "price_mae": price_mae,
@@ -77,6 +138,7 @@ def evaluate_predictions(
         "spread_mae_bps": spread_mae,
         "spread_rmse_bps": spread_rmse,
         "coverage": coverage_report,
+        "bucket_coverage": bucket_report,
     }
 
 
@@ -91,7 +153,6 @@ def save_diagnostic_plots(
     out_path.mkdir(parents=True, exist_ok=True)
     saved: list[Path] = []
 
-    # Plot 1: Target vs Empirical Coverage
     levels = sorted(metrics["coverage"].keys())
     if not levels:
         return saved
@@ -104,7 +165,7 @@ def save_diagnostic_plots(
 
     fig, ax = plt.subplots(figsize=(6.5, 4.5))
     ax.plot([min_axis, max_axis], [min_axis, max_axis], linestyle="--", color="gray", label="Ideal Calibration")
-    ax.plot(targets, empirical, marker="o", linewidth=2.2, color="#1f6feb", label="CQR Empirical")
+    ax.plot(targets, empirical, marker="o", linewidth=2.2, color="#1f6feb", label="Mondrian CQR")
     for t, e in zip(targets, empirical):
         ax.annotate(f"{e:.1f}%", (t, e), textcoords="offset points", xytext=(0, 8), ha="center")
     ax.set_title("Conformal Calibration Curve (Out-of-Sample Test Set)")
@@ -120,7 +181,6 @@ def save_diagnostic_plots(
     plt.close(fig)
     saved.append(p1)
 
-    # Plot 2: Interval Width vs Illiquidity (Staleness) at primary confidence level
     fig, ax = plt.subplots(figsize=(7.0, 4.5))
     primary_pct = 90 if 90 in metrics["coverage"] else levels[len(levels) // 2]
     staleness = test_df["days_since_last_trade"].to_numpy(dtype=np.float64)
@@ -152,3 +212,72 @@ def save_diagnostic_plots(
     saved.append(p2)
 
     return saved
+
+
+def save_html_report(
+    preds_df: pd.DataFrame,
+    metrics: dict[str, Any],
+    baseline: dict[str, float] | None,
+    plot_paths: list[Path],
+    output_dir: str | Path,
+) -> Path:
+    """Write a self-contained static HTML summary report (headless/Docker safe)."""
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    report_path = out_path / "report.html"
+
+    img_blocks = []
+    for p in plot_paths:
+        if p.exists():
+            b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+            img_blocks.append(f'<img src="data:image/png;base64,{b64}" alt="{html.escape(p.name)}" />')
+
+    cov_rows = []
+    for pct, row in sorted(metrics.get("coverage", {}).items()):
+        cov_rows.append(
+            f"<tr><td>{pct}%</td><td>{row['target']*100:.1f}%</td>"
+            f"<td>{row['empirical_coverage']*100:.2f}%</td><td>{row['avg_price_width']:.3f}</td>"
+            f"<td>{row['liquid_avg_width']:.3f}</td><td>{row['illiquid_avg_width']:.3f}</td></tr>"
+        )
+
+    b90 = metrics.get("bucket_coverage", {}).get(90, {})
+    bucket_rows = []
+    for b_name in LIQUIDITY_BUCKETS:
+        if b_name in b90:
+            r = b90[b_name]
+            cov_str = f"{r['coverage']*100:.2f}%" if np.isfinite(r["coverage"]) else "N/A"
+            w_str = f"{r['avg_width']:.3f}" if np.isfinite(r["avg_width"]) else "N/A"
+            bucket_rows.append(f"<tr><td>{b_name}</td><td>{int(r['count'])}</td><td>{cov_str}</td><td>{w_str}</td></tr>")
+
+    sample_cols = [c for c in ("bond_id", "rating", "days_since_last_trade", "liquidity_bucket", "pred_spread_bps", "price_low_90", "pred_price", "price_high_90") if c in preds_df.columns]
+    sample_html = preds_df[sample_cols].head(15).to_html(index=False, float_format=lambda x: f"{x:.3f}")
+
+    base_mae_str = f"{baseline['baseline_price_mae']:.4f}" if baseline and np.isfinite(baseline.get("baseline_price_mae", float("nan"))) else "N/A"
+    mae_str = f"{metrics['price_mae']:.4f}" if metrics and np.isfinite(metrics.get("price_mae", float("nan"))) else "N/A"
+
+    doc = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Illiquid Asset Valuation Report</title>
+<style>
+body{{font-family:system-ui,-apple-system,sans-serif;max-width:1050px;margin:2rem auto;padding:0 1rem;color:#1f2937;background:#f9fafb}}
+h1,h2{{color:#111827}} .cards{{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:1rem;margin:1rem 0}}
+.card{{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:1rem}} .val{{font-size:1.5rem;font-weight:700;color:#1d4ed8}}
+table{{border-collapse:collapse;width:100%;background:#fff;margin:1rem 0}} th,td{{border:1px solid #e5e7eb;padding:8px 10px;text-align:right}}
+th:first-child,td:first-child{{text-align:left}} th{{background:#f3f4f6}} .imgs{{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:1rem}}
+img{{width:100%;border:1px solid #e5e7eb;border-radius:8px;background:#fff}}
+</style></head><body>
+<h1>Illiquid Asset Valuation &amp; Uncertainty Calibration Report</h1>
+<div class="cards">
+  <div class="card"><div>Scored Bonds</div><div class="val">{len(preds_df)}</div></div>
+  <div class="card"><div>Model Price MAE</div><div class="val">{mae_str}</div></div>
+  <div class="card"><div>Peer-Avg Baseline MAE</div><div class="val">{base_mae_str}</div></div>
+</div>
+<h2>Overall Coverage &amp; Width</h2>
+<table><tr><th>Level</th><th>Target</th><th>Empirical</th><th>Avg Width</th><th>Liquid Width</th><th>Illiquid Width</th></tr>{''.join(cov_rows)}</table>
+<h2>90% Conditional Coverage by Liquidity Bucket (Mondrian CQR)</h2>
+<table><tr><th>Liquidity Bucket</th><th>Count</th><th>90% Coverage</th><th>Avg Width</th></tr>{''.join(bucket_rows)}</table>
+<div class="imgs">{''.join(img_blocks)}</div>
+<h2>Sample Bond Predictions (Top 15)</h2>
+{sample_html}
+</body></html>"""
+    report_path.write_text(doc, encoding="utf-8")
+    return report_path

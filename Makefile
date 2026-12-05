@@ -1,13 +1,18 @@
-.PHONY: run test docker-build docker-run
+.PHONY: run test docker-build docker-run local local-test
 
-run:
-	python -m src.main
+run: docker-run
 
-test:
-	python -m pytest -v
+test: docker-build
+	docker run --rm yubi-bond-valuation pytest -v
 
 docker-build:
 	docker build -t yubi-bond-valuation .
 
 docker-run: docker-build
 	docker run --rm yubi-bond-valuation
+
+local:
+	python -m src.main
+
+local-test:
+	python -m pytest -v

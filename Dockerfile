@@ -6,15 +6,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install strictly pinned dependencies first for reproducible caching.
-COPY pyproject.toml ./
-RUN pip install --no-cache-dir \
-    numpy==2.1.3 \
-    pandas==2.2.3 \
-    scikit-learn==1.5.2 \
-    scipy==1.14.1 \
-    matplotlib==3.9.2 \
-    pytest==8.3.4
+# Install strictly pinned direct and transitive dependencies for reproducible builds.
+COPY pyproject.toml requirements.lock ./
+RUN pip install --no-cache-dir -r requirements.lock
 
 COPY src/ ./src/
 COPY tests/ ./tests/

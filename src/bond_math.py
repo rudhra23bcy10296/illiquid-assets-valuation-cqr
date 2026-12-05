@@ -32,8 +32,8 @@ def _validate_scalar_inputs(
         raise ValueError(f"coupon_rate must be >= 0, got {coupon_rate}")
     if years_to_maturity <= 0.0:
         raise ValueError(f"years_to_maturity must be > 0, got {years_to_maturity}")
-    if freq not in VALID_FREQUENCIES:
-        raise ValueError(f"freq must be one of {VALID_FREQUENCIES}, got {freq}")
+    if isinstance(freq, bool) or (isinstance(freq, float) and not freq.is_integer()) or freq not in VALID_FREQUENCIES:
+        raise ValueError(f"freq must be an integer in {VALID_FREQUENCIES}, got {freq}")
 
 
 def total_yield_decimal(govt_yield: float, credit_spread_bps: float, freq: int = 2) -> float:
@@ -96,6 +96,23 @@ def price_bond(
     return max(pv_coupons + pv_principal, 1e-300)
 
 
+def _validate_and_cast_freqs(freq: np.ndarray | int, target_shape: tuple[int, ...]) -> np.ndarray:
+    """Validate finite integer frequencies in VALID_FREQUENCIES before int64 casting."""
+    freq_arr = np.asarray(freq)
+    if freq_arr.dtype == np.bool_:
+        raise ValueError(f"freq must be an integer in {VALID_FREQUENCIES}, got boolean.")
+    freq_float = np.atleast_1d(freq_arr.astype(np.float64))
+    if not np.all(np.isfinite(freq_float)):
+        raise ValueError("freq contains NaN or infinite values.")
+    if not np.all(np.isclose(freq_float, np.round(freq_float), atol=1e-12)):
+        raise ValueError(f"freq values must be exact integers in {VALID_FREQUENCIES}, got {freq}.")
+    freq_int = np.round(freq_float).astype(np.int64)
+    for val in np.unique(freq_int):
+        if int(val) not in VALID_FREQUENCIES:
+            raise ValueError(f"freq must be an integer in {VALID_FREQUENCIES}, got {int(val)}")
+    return np.broadcast_to(freq_int, target_shape)
+
+
 def accrued_interest(
     face_value: float,
     coupon_rate: float,
@@ -105,8 +122,8 @@ def accrued_interest(
     """Compute linear accrued interest since the last coupon date."""
     if face_value <= 0.0 or coupon_rate < 0.0 or years_to_maturity <= 0.0:
         raise ValueError("face_value > 0, coupon_rate >= 0, years_to_maturity > 0 required.")
-    if freq not in VALID_FREQUENCIES:
-        raise ValueError(f"freq must be one of {VALID_FREQUENCIES}, got {freq}")
+    if isinstance(freq, bool) or (isinstance(freq, float) and not freq.is_integer()) or freq not in VALID_FREQUENCIES:
+        raise ValueError(f"freq must be an integer in {VALID_FREQUENCIES}, got {freq}")
     return float(accrued_interest_vectorized(face_value, coupon_rate, years_to_maturity, freq=freq)[0])
 
 
@@ -126,7 +143,7 @@ def accrued_interest_vectorized(
     coupons = np.broadcast_to(coupons, target_shape)
     maturities = np.broadcast_to(maturities, target_shape)
     faces = np.broadcast_to(np.asarray(face_value, dtype=np.float64), target_shape)
-    freqs = np.broadcast_to(np.asarray(freq, dtype=np.int64), target_shape)
+    freqs = _validate_and_cast_freqs(freq, target_shape)
 
     eff_freqs = np.where(freqs > 0, freqs.astype(np.float64), 1.0)
     rem = (maturities * eff_freqs) % 1.0
@@ -145,8 +162,8 @@ def _price_uniform_freq(
     freq: int,
 ) -> np.ndarray:
     """Vectorized pricer for a batch sharing a single valid coupon frequency."""
-    if freq not in VALID_FREQUENCIES:
-        raise ValueError(f"freq must be one of {VALID_FREQUENCIES}, got {freq}")
+    if isinstance(freq, bool) or (isinstance(freq, float) and not freq.is_integer()) or freq not in VALID_FREQUENCIES:
+        raise ValueError(f"freq must be an integer in {VALID_FREQUENCIES}, got {freq}")
 
     if freq == 0:
         y = np.maximum(gov_y + spreads / 10_000.0, -0.95)
@@ -204,7 +221,7 @@ def price_bonds_vectorized(
     gov_y = np.broadcast_to(gov_y, target_shape)
     spreads = np.broadcast_to(spreads, target_shape)
     faces = np.broadcast_to(np.asarray(face_value, dtype=np.float64), target_shape)
-    freqs = np.broadcast_to(np.asarray(freq, dtype=np.int64), target_shape)
+    freqs = _validate_and_cast_freqs(freq, target_shape)
 
     if not (
         np.all(np.isfinite(faces))

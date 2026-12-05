@@ -57,15 +57,15 @@ def _encode_rating_rank(ratings: pd.Series) -> np.ndarray:
 
 
 def compute_liquidity_scale(df: pd.DataFrame) -> np.ndarray:
-    """Compute a deterministic positive scaling factor >= 1.0 for conformal intervals.
+    """Compute a mild positive within-bucket scaling factor >= 1.0 for conformal intervals.
 
-    Uses a mild, non-double-counting liquidity multiplier since quantile trees
-    already condition on staleness, ensuring liquid bonds do not undercover.
+    Combined with Mondrian liquidity buckets, this smoothly adjusts width inside
+    each bucket without over-penalizing liquid bonds.
     """
     days = np.clip(df["days_since_last_trade"].to_numpy(dtype=np.float64), 0.0, 365.0)
     bid_ask = np.clip(df["bid_ask_bps"].to_numpy(dtype=np.float64), 0.0, 500.0)
     vol = np.clip(df["avg_daily_volume_lakhs"].to_numpy(dtype=np.float64), 0.01, 1000.0)
-    scale = 1.0 + 0.005 * days + 0.004 * np.maximum(bid_ask - 5.0, 0.0) + 0.05 / np.sqrt(vol)
+    scale = 1.0 + 0.003 * days + 0.002 * np.maximum(bid_ask - 5.0, 0.0) + 0.04 / np.sqrt(vol)
     return np.maximum(scale, 1.0)
 
 

@@ -124,7 +124,7 @@ def test_adversarial_unseen_categories_missing_values_and_extreme_rates() -> Non
 
 
 def test_calibration_quality_and_liquidity_widening() -> None:
-    """Verify empirical 90% coverage and wider intervals for stale bonds on full synthetic run."""
+    """Verify empirical 90% coverage, Mondrian bucket coverage, and wider illiquid bands."""
     df = generate_synthetic_bond_market(n_days=180, bonds_per_day=30, seed=42)
     train_df, cal_df, test_df = split_chronological(df)
     model = IlliquidBondValuationModel(seed=42).fit(train_df, cal_df)
@@ -134,6 +134,9 @@ def test_calibration_quality_and_liquidity_widening() -> None:
     cov_90 = metrics["coverage"][90]["empirical_coverage"]
     assert 0.85 <= cov_90 <= 0.97, f"Expected 90% coverage near 0.90, got {cov_90:.3f}"
     assert metrics["coverage"][90]["illiquid_avg_width"] > metrics["coverage"][90]["liquid_avg_width"]
+    # Mondrian calibration must keep the illiquid (>20d) bucket well-covered too.
+    assert metrics["bucket_coverage"][90]["illiquid"]["coverage"] >= 0.85
+    assert "liquidity_bucket" in preds.columns
 
 
 def test_end_to_end_external_unlabeled_csv_pipeline(tmp_path: Path) -> None:
@@ -464,3 +467,65 @@ def test_gpt_auditor_conformal_inf_clean_dirty_single_date_and_freq(tmp_path: Pa
                 }
             )
         )
+
+
+def test_overlap_rejection_semantic_aliases_and_vectorized_freq_parity(tmp_path: Path) -> None:
+    """Verify train/eval overlap rejection, strict semantic aliases, and vectorized freq validation."""
+    # 1. Passing overlapping or identical --train-csv and --csv must raise ValueError.
+    df = generate_synthetic_bond_market(n_days=20, bonds_per_day=10, n_issuers=12, seed=17)
+    same_csv = tmp_path / "same_overlap.csv"
+    df.iloc[:40].to_csv(same_csv, index=False)
+    with pytest.raises(ValueError, match="overlaps evaluation CSV"):
+        run_pipeline(csv_path=str(same_csv), train_csv_path=str(same_csv), output_dir=tmp_path / "ov1")
+
+    # Partial 1-row overlap must also be rejected.
+    train_csv = tmp_path / "train_part.csv"
+    eval_csv = tmp_path / "eval_part.csv"
+    df.iloc[:30].to_csv(train_csv, index=False)
+    df.iloc[29:45].drop(columns=["credit_spread_bps", "true_price"]).to_csv(eval_csv, index=False)
+    with pytest.raises(ValueError, match="overlaps evaluation CSV"):
+        run_pipeline(csv_path=str(eval_csv), train_csv_path=str(train_csv), output_dir=tmp_path / "ov2")
+
+    # 2. Vectorized pricer rejects non-integer / out-of-set frequencies identically to scalar pricer.
+    for bad_freq in (0.5, 1.9, 2.5, 4.8, 7, -1, np.nan, np.inf, True):
+        with pytest.raises(ValueError):
+            price_bonds_vectorized(100.0, 0.08, 3.0, 0.065, 150.0, freq=bad_freq)
+        with pytest.raises(ValueError):
+            price_bond(100.0, 0.08, 3.0, 0.065, 150.0, freq=bad_freq)
+
+    # 3. IssueDate and Duration must NOT be silently misclassified as trade_date / years_to_maturity.
+    muni_style = pd.DataFrame(
+        {
+            "BondID": ["M1"],
+            "IssueDate": ["2020-01-01"],
+            "Coupon": [4.0],
+            "Duration": [5.2],
+        }
+    )
+    with pytest.raises(ValueError, match="missing required columns"):
+        validate_and_prepare_bond_df(muni_style)
+
+    # Bare ambiguous 'Price' column without convention is not silently assumed to be dirty true_price.
+    bare_price_df = validate_and_prepare_bond_df(
+        pd.DataFrame(
+            {
+                "bond_id": ["P1"],
+                "trade_date": ["2026-01-01"],
+                "coupon_rate": [0.08],
+                "years_to_maturity": [3.0],
+                "Price": [99.0],
+            }
+        )
+    )
+    assert "true_price" not in bare_price_df.columns
+
+
+def test_mondrian_bucket_calibration_and_html_report(tmp_path: Path) -> None:
+    """Verify Mondrian per-bucket margins, pooled fallback, and report.html generation."""
+    out_dir = tmp_path / "full_out"
+    res = run_pipeline(n_days=90, bonds_per_day=25, seed=42, output_dir=out_dir)
+    assert (out_dir / "report.html").exists()
+    html_text = (out_dir / "report.html").read_text(encoding="utf-8")
+    assert "Mondrian CQR" in html_text
+    assert "Peer-Avg Baseline" in html_text
+    assert res["metrics"]["bucket_coverage"][90]["illiquid"]["count"] > 0

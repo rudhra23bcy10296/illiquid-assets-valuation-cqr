@@ -3,15 +3,34 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import sys
 import time
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from src.data import generate_synthetic_bond_market, load_bond_csv
-from src.evaluate import evaluate_predictions, save_diagnostic_plots
+from src.evaluate import (
+    compute_peer_baseline_metrics,
+    evaluate_predictions,
+    save_diagnostic_plots,
+    save_html_report,
+)
 from src.model import IlliquidBondValuationModel
+
+
+def _observation_hashes(df: pd.DataFrame) -> set[str]:
+    """Build stable per-row hashes to detect train/evaluation observation overlap."""
+    hashes: set[str] = set()
+    for row in df.itertuples(index=False):
+        key = (
+            f"{row.bond_id}|{row.trade_date}|{float(row.coupon_rate):.6f}|"
+            f"{float(row.years_to_maturity):.4f}|{float(row.govt_yield):.6f}"
+        )
+        hashes.add(hashlib.sha256(key.encode("utf-8")).hexdigest())
+    return hashes
 
 
 def split_chronological(
@@ -101,15 +120,25 @@ def run_pipeline(
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
-    # External CSVs always score 100% of their rows; if --train-csv is provided, train & calibrate
-    # directly on that external historical tape instead of the synthetic reference market.
+    # External CSVs always score 100% of their rows; if --train-csv is provided, enforce strict
+    # disjoint observation verification before fitting and calibrating.
     if csv_path is None:
         train_df, cal_df, target_df = split_chronological(raw_df)
+        calibration_mode = "Chronological synthetic holdout (60% train / 20% cal / 20% test)"
     else:
+        target_df = raw_df
         if train_csv_path is not None:
             hist_df = load_bond_csv(train_csv_path)
             if "credit_spread_bps" not in hist_df.columns:
                 raise ValueError("--train-csv must contain 'credit_spread_bps'.")
+
+            overlap = _observation_hashes(hist_df) & _observation_hashes(target_df)
+            if overlap:
+                raise ValueError(
+                    f"Training/calibration CSV overlaps evaluation CSV on {len(overlap)} observation(s); "
+                    "out-of-sample evaluation requires strictly disjoint observations."
+                )
+
             unique_hist = hist_df["trade_date"].unique()
             if len(unique_hist) >= 2:
                 cut = min(max(int(round(len(unique_hist) * 0.75)), 1), len(unique_hist) - 1)
@@ -124,10 +153,11 @@ def run_pipeline(
                 split_idx = int(round(len(hist_df) * 0.75))
                 train_df = hist_df.iloc[:split_idx].reset_index(drop=True)
                 cal_df = hist_df.iloc[split_idx:].reset_index(drop=True)
+            calibration_mode = f"External historical tape ({train_csv_path})"
         else:
             ref_df = generate_synthetic_bond_market(n_days=n_days, bonds_per_day=bonds_per_day, seed=seed)
             train_df, cal_df, _ = split_chronological(ref_df)
-        target_df = raw_df
+            calibration_mode = "Synthetic corporate-bond reference (pass --train-csv for domain-specific calibration)"
 
     has_ground_truth = (
         not target_df.empty
@@ -152,16 +182,32 @@ def run_pipeline(
     print("YUBI ILLIQUID BOND VALUATION & UNCERTAINTY CALIBRATION ENGINE")
     print("=" * 72)
     print(f"Data Source      : {source_label}")
+    print(f"Calibration Mode : {calibration_mode}")
     print(f"Rows (Train/Cal) : {len(train_df)} / {len(cal_df)} | Scored Rows: {len(target_df)}")
     print(f"Train+Cal Time   : {fit_seconds:.3f} s")
     print(f"Inference Speed  : {bonds_per_sec:,.0f} bonds/sec ({inf_seconds * 1000:.2f} ms total)")
+    if csv_path is not None and train_csv_path is None and not target_df.empty:
+        yield_gap = abs(float(target_df["govt_yield"].median()) - float(train_df["govt_yield"].median()))
+        unknown_frac = float((target_df["rating"] == "UNKNOWN").mean())
+        if yield_gap > 0.015 or unknown_frac > 0.30:
+            print(
+                f"DOMAIN WARNING   : External CSV differs from synthetic reference "
+                f"(yield_gap={yield_gap*100:.2f}%, unknown_ratings={unknown_frac*100:.1f}%); "
+                "provide --train-csv for representative calibration."
+            )
     if not all(model.calibration_valid_.values()):
         invalid_lvls = [f"{int(round(k*100))}%" for k, ok in model.calibration_valid_.items() if not ok]
         print(f"WARNING          : Insufficient calibration weight at {invalid_lvls}; widened to domain limits.")
 
     metrics: dict[str, object] = {}
+    baseline: dict[str, float] | None = None
+    plots: list[Path] = []
     if has_ground_truth:
         metrics = evaluate_predictions(target_df, preds_df, model.confidence_levels)
+        test_features = model.feature_builder.transform(target_df)
+        baseline = compute_peer_baseline_metrics(
+            target_df, test_features["peer_rating_mean_bps"].to_numpy(dtype=np.float64)
+        )
         plots = save_diagnostic_plots(target_df, preds_df, metrics, out_path)
         print("-" * 72)
         spread_str = (
@@ -173,6 +219,10 @@ def run_pipeline(
             f"Point Accuracy   : Price MAE = {metrics['price_mae']:.4f} | "
             f"Price RMSE = {metrics['price_rmse']:.4f} | {spread_str}"
         )
+        print(
+            f"Peer-Avg Baseline: Price MAE = {baseline['baseline_price_mae']:.4f} | "
+            f"Spread MAE = {baseline['baseline_spread_mae_bps']:.2f} bps"
+        )
         print("-" * 72)
         print(f"{'Level':>7} | {'Target':>7} | {'Empirical':>9} | {'Avg Width':>9} | {'Liquid W':>9} | {'Illiquid W':>10}")
         for pct, row in metrics["coverage"].items():
@@ -180,10 +230,20 @@ def run_pipeline(
                 f"{pct:>6}% | {row['target']*100:>6.1f}% | {row['empirical_coverage']*100:>8.2f}% | "
                 f"{row['avg_price_width']:>9.3f} | {row['liquid_avg_width']:>9.3f} | {row['illiquid_avg_width']:>10.3f}"
             )
+        b90 = metrics.get("bucket_coverage", {}).get(90, {})
+        if b90:
+            parts = []
+            for label, key in [("<=5d", "liquid"), ("5-20d", "semi_liquid"), (">20d", "illiquid")]:
+                if key in b90 and b90[key]["count"] > 0:
+                    parts.append(f"{label}: {b90[key]['coverage']*100:.1f}% (n={int(b90[key]['count'])})")
+            if parts:
+                print("90% By Liquidity : " + " | ".join(parts))
         print("-" * 72)
-        print(f"Saved Outputs    : {preds_csv}, " + ", ".join(str(p) for p in plots))
+        report_html = save_html_report(preds_df, metrics, baseline, plots, out_path)
+        print(f"Saved Outputs    : {preds_csv}, {report_html}, " + ", ".join(str(p) for p in plots))
     else:
-        print(f"Saved Outputs    : {preds_csv} (0 rows or no ground-truth price column)")
+        report_html = save_html_report(preds_df, {"coverage": {}, "bucket_coverage": {}}, None, [], out_path)
+        print(f"Saved Outputs    : {preds_csv}, {report_html} (0 rows or no ground-truth price column)")
 
     if not preds_df.empty:
         print("-" * 72)

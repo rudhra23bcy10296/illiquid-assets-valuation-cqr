@@ -72,7 +72,7 @@ REQUIRED_INFERENCE_COLUMNS: Final[tuple[str, ...]] = (
 
 COLUMN_ALIASES: Final[dict[str, tuple[str, ...]]] = {
     "bond_id": ("bondid", "isin", "cusip", "ric", "ticker", "bondname", "symbol", "id"),
-    "trade_date": ("tradedate", "date", "asofdate", "pricingdate", "valuationdate", "dateweek", "issuedate"),
+    "trade_date": ("tradedate", "date", "asofdate", "pricingdate", "valuationdate", "dateweek"),
     "rating": ("rating", "creditrating", "bondrating", "rrating"),
     "sector": ("sector", "industry", "issuersector", "sectorname"),
     "coupon_rate": ("couponrate", "coupon", "couponpct", "couponratepct"),
@@ -83,7 +83,6 @@ COLUMN_ALIASES: Final[dict[str, tuple[str, ...]]] = {
         "maturityyears",
         "remainingmaturity",
         "resmatr",
-        "duration",
     ),
     "govt_yield": ("govtyield", "gsecyield", "benchmarkyield", "treasuryyield", "riskfreerate", "rfrate"),
     "days_since_last_trade": ("dayssincelasttrade", "staleness", "dayssincetrade", "agedays", "illiquiditydays"),
@@ -91,7 +90,7 @@ COLUMN_ALIASES: Final[dict[str, tuple[str, ...]]] = {
     "freq": ("freq", "frequency", "couponfreq"),
     "credit_spread_bps": ("creditspreadbps", "observedspreadbps", "spreadbps", "spread"),
     "clean_price": ("cleanprice",),
-    "true_price": ("trueprice", "dirtyprice", "marketprice", "price", "weeklyprice"),
+    "true_price": ("trueprice", "dirtyprice", "marketprice", "weeklyprice"),
 }
 
 _NULL_STRINGS: Final[set[str]] = {"", "na", "n/a", "nan", "<na>", "null", "none", "--", "-"}
@@ -164,15 +163,22 @@ def generate_synthetic_bond_market(
 
     govt_yield = _government_yield_curve(years_to_maturity, day_idx, n_days, rng)
 
+    # Create a bimodal liquidity profile: ~35% thinly traded illiquid issues (20-110+ days stale)
+    # and ~65% actively traded issues (0-12 days stale), driven by rating, sector, and issue size.
     rating_rank = np.array([RATING_ORDER.index(r) for r in ratings], dtype=np.float64)
-    illiquidity_propensity = (
-        0.35
-        + 0.14 * rating_rank
-        + 1.1 * (1.0 - issuer_base_liquidity[chosen_issuers])
-        + np.where(np.isin(bond_sectors, ["Infrastructure", "RealEstate"]), 0.8, 0.0)
+    thin_prob = np.clip(
+        0.18
+        + 0.035 * rating_rank
+        + 0.25 * (1.0 - issuer_base_liquidity[chosen_issuers])
+        + np.where(np.isin(bond_sectors, ["Infrastructure", "RealEstate", "NBFC"]), 0.14, 0.0),
+        0.10,
+        0.85,
     )
+    is_thin_trade = rng.random(n_rows) < thin_prob
+    thin_scale = 28.0 + 2.5 * rating_rank + 18.0 * (1.0 - issuer_base_liquidity[chosen_issuers])
+    liq_scale = 2.0 + 0.55 * rating_rank
     days_since_last_trade = np.clip(
-        np.round(rng.exponential(scale=np.exp(illiquidity_propensity))),
+        np.round(rng.exponential(scale=np.where(is_thin_trade, thin_scale, liq_scale))),
         0.0,
         120.0,
     ).astype(int)
@@ -200,7 +206,7 @@ def generate_synthetic_bond_market(
         day_fraction > 0.72, 0.16, 0.0
     )
 
-    noise_scale = (6.0 + 0.65 * days_since_last_trade + 2.2 * rating_rank) * (
+    noise_scale = (5.0 + 0.40 * days_since_last_trade + 2.0 * rating_rank) * (
         1.0 + np.where(day_fraction > 0.72, 0.20, 0.0)
     )
     spread_noise = rng.normal(0.0, noise_scale)
