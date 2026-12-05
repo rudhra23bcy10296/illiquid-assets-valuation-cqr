@@ -1,8 +1,8 @@
-**Submission Header:** Problem 2 – Illiquid Asset Valuation & Uncertainty Calibration
-**Candidate Name:** Rudhra Sitholey
-**Institution & Roll Identifier:** VIT Bhopal University | 23BCY10296
-**GitHub Repository Link:** https://github.com/rudhra23bcy10296/illiquid-bond-valuation-cqr
-**Target Commit Hash:** [Pending Sunday freeze – 2:00 PM IST campus cutoff]
+- **Submission Header:** Problem 2 – Illiquid Asset Valuation & Uncertainty Calibration
+- **Candidate Name:** Rudhra Sitholey
+- **Institution & Roll Identifier:** VIT Bhopal University | 23BCY10296
+- **GitHub Repository Link:** https://github.com/rudhra23bcy10296/illiquid-bond-valuation-cqr
+- **Target Commit Hash:** Pending final freeze before Sunday 2:00 PM IST (see `main` `HEAD` submitted via portal)
 
 ## 1. Problem Definition
 Illiquid fixed-income assets often go 20–120 days without trading, leaving observed marks noisy and stale. Point estimates mask liquidation risk, while global intervals undercover stale assets during credit stress or invert below zero. Yubi needs an inference engine outputting fair prices plus calibrated, liquidity-aware confidence intervals (`80%`, `90%`, `95%`) without look-ahead bias.
@@ -11,7 +11,7 @@ Illiquid fixed-income assets often go 20–120 days without trading, leaving obs
 `make run` executes end-to-end inside Docker:
 1. **Ingest:** Automatically scores any CSV placed in `input/` (`--auto-input`), or simulates a multi-regime market (~34% `>20d` stale assets) when `input/` is empty.
 2. **Causal Features:** Compute strictly prior-date (`date < t`) peer spreads and a liquidity scale factor.
-3. **Predict & Calibrate:** Estimate spread (bps) quantiles, calibrate Mondrian CQR margins per liquidity bucket (`<=5d`, `5–20d`, `>20d`), convert spreads via DCF math into positive price bounds, and run all 25 automated checks.
+3. **Predict & Calibrate:** Estimate spread (bps) quantiles, calibrate Mondrian CQR margins per liquidity bucket (`<=5d`, `5–20d`, `>20d`), convert spreads via DCF math into positive price bounds, and run all 26 automated checks.
 
 **Trade-Off:** Modeling *credit spread* instead of raw price adapts automatically when benchmark yields shift.
 
@@ -24,7 +24,7 @@ CLI prints model vs. Peer-Average baseline MAE, overall and per-bucket coverage,
 * **Mondrian CQR (`src/model.py`):** `HistGradientBoostingRegressor` models point/quantile spreads, calibrated via **Mondrian Recency-Weighted CQR** (`5.0`-day half-life heuristic assuming local approximate exchangeability; pooled fallback when `< 25` rows). Insufficient weight returns `+inf` and flags `calibration_valid_`.
 
 ## 5. Invariants, Concurrency & Edge Conditions
-Automated `pytest` (`25` checks) verifies:
+Automated `pytest` (`26` checks) verifies:
 1. **Positivity:** Finite prices/bounds `> 0`.
 2. **Ordering:** `price_low_p <= pred_price <= price_high_p`.
 3. **Nesting:** `95%` encloses `90%`, enclosing `80%`.
