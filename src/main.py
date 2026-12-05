@@ -111,12 +111,19 @@ def run_pipeline(
             if "credit_spread_bps" not in hist_df.columns:
                 raise ValueError("--train-csv must contain 'credit_spread_bps'.")
             unique_hist = hist_df["trade_date"].unique()
-            cut = max(int(round(len(unique_hist) * 0.75)), 1)
-            train_dates = set(unique_hist[:cut])
-            train_df = hist_df[hist_df["trade_date"].isin(train_dates)].reset_index(drop=True)
-            cal_df = hist_df[~hist_df["trade_date"].isin(train_dates)].reset_index(drop=True)
-            if cal_df.empty:
-                cal_df = train_df
+            if len(unique_hist) >= 2:
+                cut = min(max(int(round(len(unique_hist) * 0.75)), 1), len(unique_hist) - 1)
+                train_dates = set(unique_hist[:cut])
+                train_df = hist_df[hist_df["trade_date"].isin(train_dates)].reset_index(drop=True)
+                cal_df = hist_df[~hist_df["trade_date"].isin(train_dates)].reset_index(drop=True)
+            else:
+                if len(hist_df) < 10:
+                    raise ValueError(
+                        "Single-date --train-csv needs at least 10 rows for an independent train/calibration split."
+                    )
+                split_idx = int(round(len(hist_df) * 0.75))
+                train_df = hist_df.iloc[:split_idx].reset_index(drop=True)
+                cal_df = hist_df.iloc[split_idx:].reset_index(drop=True)
         else:
             ref_df = generate_synthetic_bond_market(n_days=n_days, bonds_per_day=bonds_per_day, seed=seed)
             train_df, cal_df, _ = split_chronological(ref_df)
@@ -148,6 +155,9 @@ def run_pipeline(
     print(f"Rows (Train/Cal) : {len(train_df)} / {len(cal_df)} | Scored Rows: {len(target_df)}")
     print(f"Train+Cal Time   : {fit_seconds:.3f} s")
     print(f"Inference Speed  : {bonds_per_sec:,.0f} bonds/sec ({inf_seconds * 1000:.2f} ms total)")
+    if not all(model.calibration_valid_.values()):
+        invalid_lvls = [f"{int(round(k*100))}%" for k, ok in model.calibration_valid_.items() if not ok]
+        print(f"WARNING          : Insufficient calibration weight at {invalid_lvls}; widened to domain limits.")
 
     metrics: dict[str, object] = {}
     if has_ground_truth:

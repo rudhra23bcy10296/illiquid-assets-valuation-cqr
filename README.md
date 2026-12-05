@@ -2,37 +2,36 @@
 
 **Yubi Engineering Campus Challenge — Problem Statement #2**
 
-An offline, deterministic-math-backed fixed-income valuation engine that prices illiquid corporate bonds and outputs calibrated nested confidence intervals (`80%`, `90%`, `95%`) using **Credit Spread Modeling + Liquidity-Scaled Recency-Weighted Conformalized Quantile Regression (CQR)**.
+An offline fixed-income valuation engine that prices illiquid corporate bonds and outputs calibrated nested confidence intervals (`80%`, `90%`, `95%`) using **Credit Spread Modeling + Liquidity-Scaled Recency-Weighted Conformalized Quantile Regression (CQR)**.
 
 ---
 
 ## One-Command Execution (< 3 Minutes, Offline)
 
-### Option A: Docker (Recommended — Single-Line End-to-End Run)
+**1. Build & Run Sample Evaluation:**
 ```bash
 docker build -t yubi-bond-valuation . && docker run --rm yubi-bond-valuation
 ```
-To run the automated invariant & unit test suite (`22` checks) inside Docker:
+
+**2. Run Invariant & Edge-Case Test Suite (`23` checks):**
 ```bash
 docker run --rm yubi-bond-valuation pytest -v
 ```
-*(Or run everything—pipeline + all tests—in one line: `docker build -t yubi-bond-valuation . && docker run --rm yubi-bond-valuation && docker run --rm yubi-bond-valuation pytest -q`.)*
 
-### Option B: Local Python 3.11 / Makefile
+**3. All-in-One (Build + Run + All Tests):**
 ```bash
-pip install -e . && python -m src.main
+docker build -t yubi-bond-valuation . && docker run --rm yubi-bond-valuation && docker run --rm yubi-bond-valuation pytest -q
 ```
-Or with `make`: `make run` / `make test` / `make docker-run`.
 
-### Option C: Scoring Your Own CSV (File, URL, or `input/` Folder)
-- **Drop any `.csv` inside `input/`** and run `python -m src.main` (interactive terminal asks `[y/N]` whether to score `input/*.csv` or run the default benchmark; use `--use-input` for non-interactive runs or `--synthetic` to ignore `input/`).
-- **Or pass a path / HTTPS URL directly:**
+---
+
+## Optional: Score Your Own CSV in Docker
+
+Place any `.csv` inside `input/` and mount `input/` + `outputs/` to score it and save results (`predictions.csv` and PNG charts) on your machine:
 ```bash
-python -m src.main --csv path/to/unseen_bonds.csv --output-dir outputs
-python -m src.main --train-csv path/to/history.csv --csv path/to/eval.csv --output-dir outputs
 docker run --rm -v "${PWD}/input:/app/input" -v "${PWD}/outputs:/app/outputs" yubi-bond-valuation python -m src.main --use-input
 ```
-*(Supports standard fixed-income aliases like `isin`/`ric`, `date`, `coupon`, `ttm`/`maturity_date`, `gsec_yield`, `market_price`, percent vs. decimal rate normalization, `freq` in `{0, 1, 2, 4, 12}`, and missing values.)*
+
 
 ---
 

@@ -8,12 +8,12 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.bond_math import price_bond, price_bonds_vectorized
+from src.bond_math import accrued_interest, price_bond, price_bonds_vectorized
 from src.data import generate_synthetic_bond_market, validate_and_prepare_bond_df
 from src.evaluate import evaluate_predictions, save_diagnostic_plots
 from src.features import TimeSafeFeatureBuilder
 from src.main import resolve_input_csvs, run_pipeline, split_chronological
-from src.model import IlliquidBondValuationModel
+from src.model import IlliquidBondValuationModel, _weighted_conformal_quantile
 
 
 def _fit_reference_model(seed: int = 42) -> tuple[IlliquidBondValuationModel, pd.DataFrame, pd.DataFrame]:
@@ -377,3 +377,90 @@ def test_second_auditor_round_pct_suffix_yyyymmdd_scalar_and_distressed(tmp_path
     out_train = tmp_path / "out_train_csv"
     run_pipeline(csv_path=str(eval_csv), train_csv_path=str(train_csv), seed=8, output_dir=out_train)
     assert len(pd.read_csv(out_train / "predictions.csv")) == 20
+
+
+def test_gpt_auditor_conformal_inf_clean_dirty_single_date_and_freq(tmp_path: Path) -> None:
+    """Verify insufficient calibration weight, clean-vs-dirty price, single-date train-csv, invalid freq."""
+    # 1. Insufficient calibration weight must return +inf rather than silent finite guarantee.
+    q_inf = _weighted_conformal_quantile(np.array([12.0]), np.array([1.0]), confidence=0.95)
+    assert np.isinf(q_inf)
+
+    df = generate_synthetic_bond_market(n_days=20, bonds_per_day=10, n_issuers=12, seed=42)
+    tr, _, te = split_chronological(df)
+    tiny_cal = df.iloc[100:101].copy()
+    m_tiny = IlliquidBondValuationModel(seed=42, max_iter=30).fit(tr, tiny_cal)
+    assert not m_tiny.calibration_valid_[0.95]
+    preds_tiny = m_tiny.predict(te.iloc[:5])
+    assert np.all(np.isfinite(preds_tiny["price_low_95"])) and np.all(preds_tiny["price_low_95"] > 0.0)
+
+    # 2. Clean price vs dirty price conversion where accrued_interest > 0 (maturity 3.25 -> elapsed 0.5).
+    dirty_ref = price_bond(100.0, 0.08, 3.25, 0.065, 150.0, freq=2)
+    accrued_ref = accrued_interest(100.0, 0.08, 3.25, freq=2)
+    assert accrued_ref > 0.0
+    clean_df = validate_and_prepare_bond_df(
+        pd.DataFrame(
+            {
+                "bond_id": ["CLEAN_1"],
+                "trade_date": ["2026-06-01"],
+                "rating": ["AA"],
+                "sector": ["Banking"],
+                "coupon_rate": [0.08],
+                "years_to_maturity": [3.25],
+                "govt_yield": [0.065],
+                "days_since_last_trade": [2],
+                "clean_price": [dirty_ref - accrued_ref],
+            }
+        )
+    )
+    assert np.isclose(clean_df.loc[0, "true_price"], dirty_ref, atol=1e-9)
+
+    # 3. Single-date --train-csv: < 10 rows raises ValueError; >= 10 rows splits disjointly.
+    single_small = df.iloc[:6].copy()
+    single_small["trade_date"] = "2026-01-01"
+    small_train_csv = tmp_path / "small_single_train.csv"
+    eval_csv = tmp_path / "eval_one.csv"
+    single_small.to_csv(small_train_csv, index=False)
+    df.iloc[:3].drop(columns=["credit_spread_bps", "true_price"]).to_csv(eval_csv, index=False)
+    with pytest.raises(ValueError, match="at least 10 rows"):
+        run_pipeline(csv_path=str(eval_csv), train_csv_path=str(small_train_csv), output_dir=tmp_path / "o1")
+
+    single_ok = df.iloc[:16].copy()
+    single_ok["trade_date"] = "2026-01-01"
+    ok_train_csv = tmp_path / "ok_single_train.csv"
+    single_ok.to_csv(ok_train_csv, index=False)
+    run_pipeline(csv_path=str(eval_csv), train_csv_path=str(ok_train_csv), seed=42, output_dir=tmp_path / "o2")
+    assert len(pd.read_csv(tmp_path / "o2" / "predictions.csv")) == 3
+
+    # 4. Invalid / non-integer frequency inputs: numeric invalid -> safe fallback 2; text -> ValueError.
+    freq_df = validate_and_prepare_bond_df(
+        pd.DataFrame(
+            {
+                "bond_id": ["F1", "F2", "F3", "F4"],
+                "trade_date": ["2026-01-01"] * 4,
+                "rating": ["AA"] * 4,
+                "sector": ["Banking"] * 4,
+                "coupon_rate": [0.08] * 4,
+                "years_to_maturity": [3.0] * 4,
+                "govt_yield": [0.065] * 4,
+                "days_since_last_trade": [2] * 4,
+                "freq": [2.5, -1, 7, np.nan],
+            }
+        )
+    )
+    assert list(freq_df["freq"]) == [2, 2, 2, 2]
+    with pytest.raises(ValueError):
+        validate_and_prepare_bond_df(
+            pd.DataFrame(
+                {
+                    "bond_id": ["F_BAD"],
+                    "trade_date": ["2026-01-01"],
+                    "rating": ["AA"],
+                    "sector": ["Banking"],
+                    "coupon_rate": [0.08],
+                    "years_to_maturity": [3.0],
+                    "govt_yield": [0.065],
+                    "days_since_last_trade": [2],
+                    "freq": ["monthly_bad"],
+                }
+            )
+        )

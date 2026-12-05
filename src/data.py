@@ -15,7 +15,11 @@ from typing import Final
 import numpy as np
 import pandas as pd
 
-from src.bond_math import VALID_FREQUENCIES, price_bonds_vectorized
+from src.bond_math import (
+    VALID_FREQUENCIES,
+    accrued_interest_vectorized,
+    price_bonds_vectorized,
+)
 
 RATING_ORDER: Final[tuple[str, ...]] = (
     "AAA",
@@ -86,7 +90,8 @@ COLUMN_ALIASES: Final[dict[str, tuple[str, ...]]] = {
     "face_value": ("facevalue", "parvalue", "face"),
     "freq": ("freq", "frequency", "couponfreq"),
     "credit_spread_bps": ("creditspreadbps", "observedspreadbps", "spreadbps", "spread"),
-    "true_price": ("trueprice", "marketprice", "price", "cleanprice", "dirtyprice", "weeklyprice"),
+    "clean_price": ("cleanprice",),
+    "true_price": ("trueprice", "dirtyprice", "marketprice", "price", "weeklyprice"),
 }
 
 _NULL_STRINGS: Final[set[str]] = {"", "na", "n/a", "nan", "<na>", "null", "none", "--", "-"}
@@ -382,8 +387,10 @@ def validate_and_prepare_bond_df(df: pd.DataFrame) -> pd.DataFrame:
 
     if "freq" not in out.columns:
         out["freq"] = 2
-    freq_parsed = _parse_numeric_series(out["freq"]).replace([np.inf, -np.inf], np.nan).fillna(2).round().astype(int)
-    out["freq"] = freq_parsed.where(freq_parsed.isin(VALID_FREQUENCIES), 2)
+    freq_raw = _parse_numeric_series(out["freq"]).replace([np.inf, -np.inf], np.nan)
+    is_int_freq = freq_raw.notna() & np.isclose(freq_raw, np.round(freq_raw), atol=1e-9)
+    freq_int = freq_raw.where(is_int_freq, 2).round().astype(int)
+    out["freq"] = freq_int.where(freq_int.isin(VALID_FREQUENCIES), 2)
 
     coupon_num, coupon_pct_mask = _parse_numeric_with_pct_mask(out["coupon_rate"])
     coupon_num = coupon_num.replace([np.inf, -np.inf], np.nan)
@@ -434,8 +441,18 @@ def validate_and_prepare_bond_df(df: pd.DataFrame) -> pd.DataFrame:
 
     if "credit_spread_bps" in out.columns:
         out["credit_spread_bps"] = _parse_numeric_series(out["credit_spread_bps"]).replace([np.inf, -np.inf], np.nan)
+    if "clean_price" in out.columns:
+        out["clean_price"] = _parse_numeric_series(out["clean_price"]).replace([np.inf, -np.inf], np.nan)
     if "true_price" in out.columns:
         out["true_price"] = _parse_numeric_series(out["true_price"]).replace([np.inf, -np.inf], np.nan)
+    elif "clean_price" in out.columns:
+        accrued = accrued_interest_vectorized(
+            face_value=out["face_value"].to_numpy(dtype=np.float64),
+            coupon_rate=out["coupon_rate"].to_numpy(dtype=np.float64),
+            years_to_maturity=out["years_to_maturity"].to_numpy(dtype=np.float64),
+            freq=out["freq"].to_numpy(dtype=np.int64),
+        )
+        out["true_price"] = out["clean_price"] + accrued
 
     return out.sort_values(["trade_date", "bond_id"], kind="mergesort").reset_index(drop=True)
 

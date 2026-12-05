@@ -107,17 +107,33 @@ def accrued_interest(
         raise ValueError("face_value > 0, coupon_rate >= 0, years_to_maturity > 0 required.")
     if freq not in VALID_FREQUENCIES:
         raise ValueError(f"freq must be one of {VALID_FREQUENCIES}, got {freq}")
-    if freq == 0:
-        return 0.0
+    return float(accrued_interest_vectorized(face_value, coupon_rate, years_to_maturity, freq=freq)[0])
 
-    total_periods = years_to_maturity * float(freq)
-    rem = total_periods % 1.0
-    if rem < 1e-12 or abs(rem - 1.0) < 1e-12:
-        elapsed_frac = 0.0
-    else:
-        elapsed_frac = 1.0 - rem
-    coupon_cf = face_value * coupon_rate / float(freq)
-    return float(coupon_cf * elapsed_frac)
+
+def accrued_interest_vectorized(
+    face_value: np.ndarray | float,
+    coupon_rate: np.ndarray | float,
+    years_to_maturity: np.ndarray | float,
+    freq: np.ndarray | int = 2,
+) -> np.ndarray:
+    """Vectorized linear accrued interest since the previous coupon date."""
+    coupons = np.atleast_1d(np.asarray(coupon_rate, dtype=np.float64))
+    maturities = np.atleast_1d(np.asarray(years_to_maturity, dtype=np.float64))
+    if maturities.size == 0:
+        return np.empty(0, dtype=np.float64)
+
+    target_shape = np.broadcast_shapes(coupons.shape, maturities.shape)
+    coupons = np.broadcast_to(coupons, target_shape)
+    maturities = np.broadcast_to(maturities, target_shape)
+    faces = np.broadcast_to(np.asarray(face_value, dtype=np.float64), target_shape)
+    freqs = np.broadcast_to(np.asarray(freq, dtype=np.int64), target_shape)
+
+    eff_freqs = np.where(freqs > 0, freqs.astype(np.float64), 1.0)
+    rem = (maturities * eff_freqs) % 1.0
+    on_coupon = (rem < 1e-12) | (np.abs(rem - 1.0) < 1e-12)
+    elapsed_frac = np.where((freqs == 0) | on_coupon, 0.0, 1.0 - rem)
+    coupon_cf = np.where(freqs > 0, faces * coupons / eff_freqs, 0.0)
+    return coupon_cf * elapsed_frac
 
 
 def _price_uniform_freq(

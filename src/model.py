@@ -30,8 +30,8 @@ def _weighted_conformal_quantile(
     """Compute finite-sample recency-weighted conformal quantile (Barber et al., 2023).
 
     With normalized weights w_i in (0, 1] and weight 1 assigned to the test point,
-    finds the smallest score threshold whose cumulative normalized weight >= confidence.
-    Falls back to standard unweighted conformal quantile when weights are equal.
+    returns ``float('inf')`` when cumulative normalized weight cannot reach
+    ``confidence`` (insufficient effective calibration sample size).
     """
     n = scores.shape[0]
     if n == 0:
@@ -43,6 +43,8 @@ def _weighted_conformal_quantile(
 
     total_weight = float(np.sum(sorted_weights)) + 1.0  # +1 for the unseen test point
     cum_weights = np.cumsum(sorted_weights) / total_weight
+    if cum_weights[-1] < confidence:
+        return float("inf")
     idx = int(np.searchsorted(cum_weights, confidence, side="left"))
     idx = min(max(idx, 0), n - 1)
     return float(sorted_scores[idx])
@@ -62,6 +64,7 @@ class IlliquidBondValuationModel:
     point_model: HistGradientBoostingRegressor | None = None
     quantile_models: dict[float, HistGradientBoostingRegressor] = field(default_factory=dict)
     conformal_margins: dict[float, float] = field(default_factory=dict)
+    calibration_valid_: dict[float, bool] = field(default_factory=dict)
     is_fitted: bool = False
 
     def _make_regressor(self, loss: str, quantile: float | None = None) -> HistGradientBoostingRegressor:
@@ -125,6 +128,7 @@ class IlliquidBondValuationModel:
         cal_weights = np.exp(-np.log(2.0) * age_days / half_life_days)
 
         self.conformal_margins = {}
+        self.calibration_valid_ = {}
         for c in levels:
             alpha = 1.0 - c
             q_lo_key = round(alpha / 2.0, 6)
@@ -136,7 +140,9 @@ class IlliquidBondValuationModel:
             lo_sorted = np.minimum(raw_lo, raw_hi)
             hi_sorted = np.maximum(raw_lo, raw_hi)
             nonconformity = np.maximum(lo_sorted - y_cal, y_cal - hi_sorted) / cal_scale
-            self.conformal_margins[c] = _weighted_conformal_quantile(nonconformity, cal_weights, c)
+            q_val = _weighted_conformal_quantile(nonconformity, cal_weights, c)
+            self.conformal_margins[c] = q_val
+            self.calibration_valid_[c] = bool(np.isfinite(q_val))
 
         self.is_fitted = True
         return self
@@ -183,10 +189,15 @@ class IlliquidBondValuationModel:
 
             lo_sorted = np.minimum(raw_lo, raw_hi)
             hi_sorted = np.maximum(raw_lo, raw_hi)
-            margin = self.conformal_margins[c] * scale
-
-            cal_lo = np.clip(lo_sorted - margin, MIN_SAFE_SPREAD_BPS, MAX_SAFE_SPREAD_BPS)
-            cal_hi = np.clip(hi_sorted + margin, MIN_SAFE_SPREAD_BPS, MAX_SAFE_SPREAD_BPS)
+            q_margin = self.conformal_margins[c]
+            if not np.isfinite(q_margin):
+                # Insufficient effective calibration weight -> fall back to full safe domain bounds.
+                cal_lo = np.full_like(lo_sorted, MIN_SAFE_SPREAD_BPS)
+                cal_hi = np.full_like(hi_sorted, MAX_SAFE_SPREAD_BPS)
+            else:
+                margin = q_margin * scale
+                cal_lo = np.clip(lo_sorted - margin, MIN_SAFE_SPREAD_BPS, MAX_SAFE_SPREAD_BPS)
+                cal_hi = np.clip(hi_sorted + margin, MIN_SAFE_SPREAD_BPS, MAX_SAFE_SPREAD_BPS)
 
             # Guarantee nested bounds & point containment without ever shrinking coverage.
             nested_lo = np.minimum(cal_lo, prev_lo)
