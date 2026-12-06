@@ -1,8 +1,8 @@
 - **Submission Header:** Problem 2 – Illiquid Asset Valuation & Uncertainty Calibration
 - **Candidate Name:** Rudhra Sitholey
 - **Institution & Roll Identifier:** VIT Bhopal University | 23BCY10296
-- **GitHub Repository Link:** https://github.com/rudhra23bcy10296/illiquid-bond-valuation-cqr
-- **Target Commit Hash:** 582f8c69199e55781f97c246c2ea086589553bf2
+- **GitHub Repository Link:** https://github.com/rudhra23bcy10296/illiquid-assets-valuation-cqr
+- **Target Commit Hash:** 72c0c725b930ff6ae9b930e2182f4035bd101fb3
 
 ## 1. Problem Definition
 Illiquid fixed-income assets often go 20–120 days without trading, leaving observed marks noisy and stale. Point estimates mask liquidation risk, while global intervals undercover stale assets during credit stress or invert below zero. Yubi needs an inference engine outputting fair prices plus calibrated, liquidity-aware confidence intervals (`80%`, `90%`, `95%`) without look-ahead bias.
