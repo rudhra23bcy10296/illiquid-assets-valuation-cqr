@@ -12,9 +12,6 @@ build/
 outputs/
 input/*.csv
 
-# Local planning & study notes (delete folder before final submission if desired)
-_local_notes/
-
 # OS / Editor
 .DS_Store
 Thumbs.db
