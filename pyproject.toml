@@ -3,7 +3,7 @@ requires = ["setuptools==75.6.0", "wheel==0.45.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "yubi-illiquid-bond-valuation"
+name = "yubi-illiquid-asset-valuation"
 version = "0.1.0"
 description = "Illiquid fixed-income asset valuation and conformal uncertainty calibration engine"
 readme = "README.md"
